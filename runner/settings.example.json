@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "command(python3)",
+      "command(ls)",
+      "command(cat)",
+      "command(mkdir)",
+      "command(git status)",
+      "command(git diff)",
+      "command(git log)",
+      "command(git add)",
+      "command(git commit)"
+    ],
+    "deny": [
+      "command(git push)",
+      "command(sudo)"
+    ]
+  }
+}

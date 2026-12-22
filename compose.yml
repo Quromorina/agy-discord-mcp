@@ -1,0 +1,99 @@
+# Two containers for the Discord trial bot.
+#
+#   agy-bridge  Discord <-> HTTP. Has the bot token. Has no agy, no docker.sock.
+#   agy-runner  HTTP <-> agy. Has agy's login. Has no Discord token.
+#
+# The runner's HTTP port is not published to the host. The only network the two
+# containers share is "relay", which has no route to the outside.
+#
+# Files on the host, all owned by you (see "試験の手順" in README.md):
+#   ~/.config/agy-bridge/token                 bot token, one line, mode 600
+#   ~/.config/agy-bridge/access.json           copy of access.example.json
+#   ~/.config/agy-bridge/runner-settings.json  copy of runner/settings.example.json
+name: agy-bridge
+
+services:
+  agy-bridge:
+    build: .
+    image: agy-bridge:local
+    init: true
+    restart: "no"
+    # Must match the owner of the token file so the mode-600 secret is readable.
+    user: "${AGY_BRIDGE_UID:-1000}:${AGY_BRIDGE_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 512m
+    tmpfs:
+      - /tmp
+      - /run/agy-bridge:uid=${AGY_BRIDGE_UID:-1000},gid=${AGY_BRIDGE_GID:-1000},mode=0700
+    environment:
+      HOME: /tmp
+      DISCORD_BOT_TOKEN_FILE: /run/secrets/discord_bot_token
+      AGY_DISCORD_STATE_DIR: /state
+      AGY_DISCORD_ACCESS_FILE: /config/access.json
+      AGY_DISCORD_PID_FILE: /run/agy-bridge/bot.pid
+      AGY_RUNNER_URL: http://agy-runner:8765/run
+      AGY_RESUME_BY_CHANNEL: "true"
+      AGY_TIMEOUT_MS: "600000"
+    secrets:
+      - discord_bot_token
+    volumes:
+      - agy-bridge-state:/state
+      - ${HOME}/.config/agy-bridge/access.json:/config/access.json:ro
+    networks: [relay, bridge-egress]
+    depends_on:
+      agy-runner:
+        condition: service_healthy
+
+  agy-runner:
+    build: ./runner
+    image: agy-runner:local
+    init: true
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 2g
+    tmpfs:
+      - /tmp
+    environment:
+      AGY_WORKDIR: /work
+      AGY_TIMEOUT_SEC: "600"
+    volumes:
+      # agy's login and conversations live here.
+      - agy-runner-home:/home/agy
+      # The only place agy is meant to work in.
+      - agy-work:/work
+      # What agy may do. Read-only, so a run cannot widen its own permissions.
+      - ${HOME}/.config/agy-bridge/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
+    networks: [relay, runner-egress]
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+networks:
+  # Bridge <-> runner only. No route out, nothing published.
+  relay:
+    internal: true
+  # Outbound access for Discord.
+  bridge-egress: {}
+  # Outbound access for the model API.
+  runner-egress: {}
+
+secrets:
+  discord_bot_token:
+    file: ${HOME}/.config/agy-bridge/token
+
+volumes:
+  agy-bridge-state: {}
+  agy-runner-home: {}
+  agy-work: {}
