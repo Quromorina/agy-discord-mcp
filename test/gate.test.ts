@@ -29,9 +29,9 @@ describe('channelGateDecision', () => {
     expect(channelGateDecision({ channels: {} }, 'c1', 'u1')).toBe('drop')
   })
 
-  it('passes an allowlisted channel with no per-channel user restriction', () => {
+  it('drops everyone in an allowlisted channel whose allowUsers is empty', () => {
     const access = { channels: { c1: { requireMention: true, allowUsers: [] } } }
-    expect(channelGateDecision(access, 'c1', 'anyone')).toBe('pass')
+    expect(channelGateDecision(access, 'c1', 'anyone')).toBe('drop')
   })
 
   it('drops a sender not in the per-channel user allowlist', () => {

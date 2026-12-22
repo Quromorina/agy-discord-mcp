@@ -8,7 +8,7 @@
     "README.md",
     "LICENSE",
     "agy-mcp-config.example.json",
-    ".env.example"
+    "access.example.json"
   ],
   "bin": {
     "agy-discord-mcp": "dist/cli.js"
@@ -19,6 +19,7 @@
     "dev:bot": "tsx src/cli.ts bot",
     "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "test": "vitest run",
+    "test:runner": "python3 -m unittest discover -s runner -v",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "repository": {
@@ -45,13 +46,11 @@
   ],
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "cross-spawn": "^7.0.6",
     "discord.js": "^14.28.1"
   },
   "devDependencies": {
     "@emnapi/core": "^1.11.1",
     "@emnapi/runtime": "^1.11.1",
-    "@types/cross-spawn": "^6.0.6",
     "@types/node": "^24.0.0",
     "tsx": "^4.20.0",
     "typescript": "^5.8.0",

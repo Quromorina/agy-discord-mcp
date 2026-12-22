@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDuration, parseControlCommand, partitionReplay } from '../src/control.js'
-import type { QueuedMessage } from '../src/types.js'
+import { formatDuration, parseControlCommand } from '../src/control.js'
 
 describe('parseControlCommand', () => {
   it('recognizes bare ! and / commands, case-insensitively', () => {
@@ -26,43 +25,6 @@ describe('parseControlCommand', () => {
     expect(parseControlCommand('!unknown')).toBeUndefined()
     expect(parseControlCommand('hello <@1> !stop')).toBeUndefined()
     expect(parseControlCommand('')).toBeUndefined()
-  })
-})
-
-describe('partitionReplay', () => {
-  const now = Date.parse('2026-11-14T12:00:00Z')
-  const msg = (id: string, receivedAt: string): QueuedMessage => ({
-    id,
-    chatId: 'c',
-    messageId: id,
-    userId: 'u',
-    user: 'user',
-    content: 'hi',
-    createdAt: receivedAt,
-    receivedAt,
-    source: 'discord',
-    attachments: [],
-    status: 'pending',
-  })
-
-  it('replays recent messages and drops stale or undated ones', () => {
-    const { replay, stale } = partitionReplay(
-      [
-        msg('fresh', '2026-11-14T11:30:00Z'),
-        msg('old', '2026-11-14T09:00:00Z'),
-        msg('bad', 'not-a-date'),
-      ],
-      now,
-      60 * 60 * 1000,
-    )
-    expect(replay.map(m => m.id)).toEqual(['fresh'])
-    expect(stale.map(m => m.id)).toEqual(['old', 'bad'])
-  })
-
-  it('disables replay when maxAge is 0', () => {
-    const { replay, stale } = partitionReplay([msg('fresh', '2026-11-14T11:59:59Z')], now, 0)
-    expect(replay).toEqual([])
-    expect(stale).toHaveLength(1)
   })
 })
 

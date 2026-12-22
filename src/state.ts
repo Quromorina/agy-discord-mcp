@@ -1,5 +1,4 @@
 import {
-  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -15,9 +14,24 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { Access, GroupPolicy, QueuedMessage, StatePaths, ThreadMap } from './types.js'
 
-export function getStatePaths(stateDir = defaultStateDir()): StatePaths {
+// With no argument the paths come from the environment, where the access file
+// and pid file can be placed outside the state directory (a read-only config
+// mount and a tmpfs in the container setup). An explicit stateDir ignores those
+// overrides.
+export function getStatePaths(stateDir?: string, env: NodeJS.ProcessEnv = process.env): StatePaths {
+  if (stateDir === undefined) {
+    const paths = getStatePaths(defaultStateDir())
+    const accessFile = env.AGY_DISCORD_ACCESS_FILE?.trim()
+    const botPidFile = env.AGY_DISCORD_PID_FILE?.trim()
+    return {
+      ...paths,
+      ...(accessFile ? { accessFile } : {}),
+      ...(botPidFile ? { botPidFile } : {}),
+    }
+  }
   return {
     stateDir,
+    // Legacy token file. Never read or written; its presence blocks startup.
     envFile: join(stateDir, '.env'),
     accessFile: join(stateDir, 'access.json'),
     approvedDir: join(stateDir, 'approved'),
@@ -40,46 +54,9 @@ export function ensureStateDir(paths = getStatePaths()): void {
   mkdirSync(paths.stateDir, { recursive: true, mode: 0o700 })
 }
 
-export function loadStateEnv(paths = getStatePaths()): void {
-  try {
-    chmodSync(paths.envFile, 0o600)
-  } catch {}
-
-  let raw = ''
-  try {
-    raw = readFileSync(paths.envFile, 'utf8')
-  } catch {
-    return
-  }
-
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(trimmed)
-    if (!match) continue
-    const [, key, value] = match
-    if (process.env[key] === undefined) process.env[key] = unquoteEnv(value)
-  }
-}
-
-function unquoteEnv(value: string): string {
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    return value.slice(1, -1)
-  }
-  return value
-}
-
-export function writeToken(token: string, paths = getStatePaths()): void {
-  ensureStateDir(paths)
-  writeFileSync(paths.envFile, `DISCORD_BOT_TOKEN=${token.trim()}\n`, { mode: 0o600 })
-}
-
 export function defaultAccess(): Access {
   return {
-    dmPolicy: 'pairing',
+    dmPolicy: 'disabled',
     allowUsers: [],
     channels: {},
     pending: {},
@@ -93,7 +70,7 @@ export function loadAccess(paths = getStatePaths()): Access {
   if (!parsed) return defaultAccess()
 
   return {
-    dmPolicy: parsed.dmPolicy ?? 'pairing',
+    dmPolicy: normalizeDmPolicy(parsed.dmPolicy),
     allowUsers: parsed.allowUsers ?? [],
     channels: normalizeChannels(parsed.channels),
     pending: parsed.pending ?? {},
@@ -102,6 +79,43 @@ export function loadAccess(paths = getStatePaths()): Access {
     replyToMode: parsed.replyToMode ?? 'first',
     textChunkLimit: parsed.textChunkLimit,
     chunkMode: parsed.chunkMode ?? 'newline',
+  }
+}
+
+// Anything but a known policy (missing, misspelled) means DMs stay off.
+function normalizeDmPolicy(value: unknown): Access['dmPolicy'] {
+  return value === 'pairing' || value === 'allowlist' ? value : 'disabled'
+}
+
+// Startup check for access.json. A channel with no allowUsers would accept
+// anyone who can post in it; the inbound gate already drops such channels, and
+// refusing to start makes the misconfiguration visible instead of leaving a
+// silently dead channel. Placeholder (non-numeric) IDs are refused too.
+export function assertStartableAccess(access: Pick<Access, 'channels'>): void {
+  assertSnowflakes(access)
+  const open = Object.entries(access.channels)
+    .filter(([, policy]) => policy.allowUsers.length === 0)
+    .map(([channelId]) => channelId)
+  if (open.length > 0) {
+    throw new Error(
+      `Refusing to start: channel(s) ${open.join(', ')} in access.json have an empty allowUsers list. ` +
+        'List the Discord user IDs allowed to use each channel.',
+    )
+  }
+}
+
+const SNOWFLAKE = /^\d{5,25}$/
+
+function assertSnowflakes(access: Pick<Access, 'channels'>): void {
+  for (const [channelId, policy] of Object.entries(access.channels)) {
+    const bad = [channelId, ...policy.allowUsers].filter(id => !SNOWFLAKE.test(id))
+    if (bad.length > 0) {
+      throw new Error(
+        `Refusing to start: access.json has an entry that is not a numeric Discord ID (${bad
+          .map(id => JSON.stringify(id.slice(0, 40)))
+          .join(', ')}). Replace the placeholder with the real ID.`,
+      )
+    }
   }
 }
 
@@ -227,6 +241,22 @@ export async function markMessagesHandled(
     let changed = 0
     for (const item of queue) {
       if (wanted.has(item.id) && item.status !== 'handled') {
+        item.status = 'handled'
+        changed += 1
+      }
+    }
+    if (changed > 0) await writeJsonAtomic(paths.queueFile, queue)
+    return changed
+  })
+}
+
+// Mark every pending message handled without running it. Returns the count.
+export async function markAllPendingHandled(paths = getStatePaths()): Promise<number> {
+  return await withFileLock(paths.queueFile, async () => {
+    const queue = readQueue(paths)
+    let changed = 0
+    for (const item of queue) {
+      if (item.status === 'pending') {
         item.status = 'handled'
         changed += 1
       }

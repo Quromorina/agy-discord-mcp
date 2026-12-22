@@ -2,13 +2,14 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { RunOptions } from '../src/agy.js'
 import { RelayController, type RelayBridge, type RelayRunner } from '../src/relay.js'
+import { RunnerError, type RunOptions } from '../src/runner-client.js'
 import { appendQueuedMessage, getStatePaths, readQueue } from '../src/state.js'
-import type { LocalAttachment, QueuedMessage, StatePaths } from '../src/types.js'
+import type { QueuedMessage, StatePaths } from '../src/types.js'
 
+type Reply = { text: string; deniedCount?: number; status?: string }
 type Deferred = {
-  resolve: (value: { text: string; filePaths: string[] }) => void
+  resolve: (value: Reply) => void
   reject: (err: Error) => void
 }
 
@@ -20,8 +21,8 @@ class FakeRunner implements RelayRunner {
 
   runForMessage(message: QueuedMessage, options?: RunOptions) {
     this.calls.push({ message, options })
-    return new Promise<{ text: string; filePaths: string[] }>((resolve, reject) => {
-      options?.signal?.addEventListener('abort', () => reject(new Error('agy run cancelled')))
+    return new Promise<Reply>((resolve, reject) => {
+      options?.signal?.addEventListener('abort', () => reject(new RunnerError('cancelled')))
       this.pending.push({ resolve, reject })
     })
   }
@@ -40,13 +41,12 @@ class FakeBridge implements RelayBridge {
   sent: { chatId: string; text: string; replyTo?: string; files?: string[] }[] = []
   reactions: string[] = []
   unreactions: string[] = []
-  downloads: LocalAttachment[] | Error = []
-  failFilesOnce = false
+  failSendOnce = false
 
   async sendMessage(params: { chatId: string; text: string; replyTo?: string; files?: string[] }) {
-    if (this.failFilesOnce && params.files?.length) {
-      this.failFilesOnce = false
-      throw new Error('upload failed')
+    if (this.failSendOnce) {
+      this.failSendOnce = false
+      throw new Error('SEND-ERROR-DETAIL')
     }
     this.sent.push(params)
     return ['sent-id']
@@ -58,10 +58,6 @@ class FakeBridge implements RelayBridge {
   async unreact(_chatId: string, messageId: string, emoji: string): Promise<void> {
     this.unreactions.push(`${messageId}:${emoji}`)
   }
-  async downloadAttachmentFiles(): Promise<LocalAttachment[]> {
-    if (this.downloads instanceof Error) throw this.downloads
-    return this.downloads
-  }
 }
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
@@ -72,6 +68,7 @@ describe('RelayController', () => {
   let bridge: FakeBridge
   let runner: FakeRunner
   let relay: RelayController
+  let logs: string[] = []
   let clock = Date.parse('2026-11-14T12:00:00Z')
 
   function message(id: string, content = `prompt ${id}`, extra: Partial<QueuedMessage> = {}) {
@@ -107,12 +104,13 @@ describe('RelayController', () => {
     bridge = new FakeBridge()
     runner = new FakeRunner()
     clock = Date.parse('2026-11-14T12:00:00Z')
+    logs = []
     relay = new RelayController(
       bridge,
       runner,
       paths,
-      { resumeByChannel: true, replayMaxAgeMs: 60 * 60 * 1000, downloadAttachments: true },
-      { now: () => clock, log: () => {} },
+      { resumeByChannel: true },
+      { now: () => clock, log: line => logs.push(line) },
     )
   })
   afterEach(async () => {
@@ -123,32 +121,77 @@ describe('RelayController', () => {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   })
 
-  it('runs a message, replies with text and files, and marks it handled', async () => {
+  it('runs a message, replies with the text only, and marks it handled', async () => {
     await deliver(message('m1'))
     expect(runner.calls).toHaveLength(1)
-    runner.pending[0].resolve({ text: 'done', filePaths: ['/out/a.png'] })
+    runner.pending[0].resolve({ text: 'done', status: 'completed' })
+    await relay.whenIdle('chan')
+    expect(bridge.sent).toEqual([{ chatId: 'chan', text: 'done', replyTo: 'm1' }])
+    expect(status('m1')).toBe('handled')
+    expect(logs).toEqual(['run finished message=m1 status=completed denied=0'])
+  })
+
+  it('adds a fixed notice, with a count only, when agy reports denied actions', async () => {
+    await deliver(message('m1'))
+    runner.pending[0].resolve({ text: 'I could not push.', deniedCount: 2 })
+    await relay.whenIdle('chan')
+    expect(bridge.sent[0].text).toBe(
+      'I could not push.\n\n（許可されていない操作が 2 件あり、実行されませんでした）',
+    )
+  })
+
+  it('sends just the notice when everything was denied and agy said nothing', async () => {
+    await deliver(message('m1'))
+    runner.pending[0].resolve({ text: '', deniedCount: 1 })
+    await relay.whenIdle('chan')
+    expect(bridge.sent[0].text).toBe('（許可されていない操作が 1 件あり、実行されませんでした）')
+  })
+
+  it('reports a failed run with a fixed text and the kind only', async () => {
+    await deliver(message('m1', 'PROMPT-BODY'))
+    runner.pending[0].reject(new RunnerError('agy_exit'))
     await relay.whenIdle('chan')
     expect(bridge.sent).toEqual([
-      { chatId: 'chan', text: 'done', replyTo: 'm1', files: ['/out/a.png'] },
+      { chatId: 'chan', text: 'agy の実行に失敗しました。（種類: agy_exit）', replyTo: 'm1' },
     ])
     expect(status('m1')).toBe('handled')
+    expect(logs).toEqual(['run failed message=m1 kind=agy_exit'])
   })
 
-  it('falls back to a text-only reply when attaching fails', async () => {
-    bridge.failFilesOnce = true
-    await deliver(message('m1'))
-    runner.pending[0].resolve({ text: 'done', filePaths: ['/out/a.png'] })
+  it('never puts an unexpected error message into Discord or the log', async () => {
+    await deliver(message('m1', 'PROMPT-BODY'))
+    runner.pending[0].reject(new Error('agy exited with code 1: STDERR-SECRET /home/agy/.gemini'))
     await relay.whenIdle('chan')
-    expect(bridge.sent).toHaveLength(1)
-    expect(bridge.sent[0].text).toContain('could not be attached')
-    expect(bridge.sent[0].files).toBeUndefined()
+    expect(bridge.sent[0].text).toBe('agy の実行に失敗しました。（種類: internal）')
+    expect(logs.join('\n')).not.toMatch(/STDERR-SECRET|PROMPT-BODY|\.gemini/)
+    expect(logs).toEqual(['run failed message=m1 kind=internal'])
   })
 
-  it('reports a failed run and marks it handled', async () => {
+  it('uses the matching fixed text for timeouts, a busy runner and an unreachable runner', async () => {
+    const expected: [RunnerError, string][] = [
+      [new RunnerError('agy_timeout'), 'agy の実行が時間内に終わりませんでした。（種類: agy_timeout）'],
+      [new RunnerError('timeout'), 'agy の実行が時間内に終わりませんでした。（種類: timeout）'],
+      [
+        new RunnerError('busy'),
+        '実行役が別の依頼を処理中です。少し待ってから送り直してください。（種類: busy）',
+      ],
+      [new RunnerError('unreachable'), 'agy の実行役に接続できませんでした。（種類: unreachable）'],
+    ]
+    for (const [index, [error]] of expected.entries()) {
+      await deliver(message(`m${index}`))
+      runner.pending[index].reject(error)
+      await relay.whenIdle('chan')
+    }
+    expect(bridge.sent.map(item => item.text)).toEqual(expected.map(([, text]) => text))
+  })
+
+  it('treats a failed Discord send as a failure without logging its detail', async () => {
+    bridge.failSendOnce = true
     await deliver(message('m1'))
-    runner.pending[0].reject(new Error('agy exited with code 1: boom'))
+    runner.pending[0].resolve({ text: 'done' })
     await relay.whenIdle('chan')
-    expect(bridge.sent[0].text).toBe('agy run failed: agy exited with code 1: boom')
+    expect(bridge.sent.map(item => item.text)).toEqual(['agy の実行に失敗しました。（種類: internal）'])
+    expect(logs.join('\n')).not.toContain('SEND-ERROR-DETAIL')
     expect(status('m1')).toBe('handled')
   })
 
@@ -158,11 +201,11 @@ describe('RelayController', () => {
     expect(runner.calls).toHaveLength(1)
     expect(bridge.reactions).toEqual(['m2:⏳'])
 
-    runner.pending[0].resolve({ text: 'one', filePaths: [] })
+    runner.pending[0].resolve({ text: 'one' })
     await vi.waitFor(() => expect(runner.calls).toHaveLength(2))
     expect(bridge.unreactions).toEqual(['m2:⏳'])
 
-    runner.pending[1].resolve({ text: 'two', filePaths: [] })
+    runner.pending[1].resolve({ text: 'two' })
     await relay.whenIdle('chan')
     expect(bridge.sent.map(item => item.text)).toEqual(['one', 'two'])
   })
@@ -210,7 +253,7 @@ describe('RelayController', () => {
     expect(runner.forgets).toEqual(['chan'])
     await vi.waitFor(() => expect(bridge.sent[0]?.text).toContain('current task will finish'))
 
-    runner.pending[0].resolve({ text: 'done', filePaths: [] })
+    runner.pending[0].resolve({ text: 'done' })
     await relay.whenIdle('chan')
     expect(runner.forgets).toEqual(['chan', 'chan'])
   })
@@ -220,7 +263,7 @@ describe('RelayController', () => {
       bridge,
       runner,
       paths,
-      { resumeByChannel: false, replayMaxAgeMs: 0, downloadAttachments: true },
+      { resumeByChannel: false },
       { now: () => clock, log: () => {} },
     )
     await deliver(message('n', '!new'))
@@ -228,39 +271,7 @@ describe('RelayController', () => {
     await vi.waitFor(() => expect(bridge.sent[0]?.text).toContain('resume is off'))
   })
 
-  it('passes downloaded attachments to the runner', async () => {
-    bridge.downloads = [{ id: 'a1', name: 'pic.png', path: '/inbox/a1.png' }]
-    const attachments = [{ id: 'a1', name: 'pic.png', size: 10, contentType: 'image/png' }]
-    await deliver(message('m1', 'look', { attachments }))
-    await vi.waitFor(() => expect(runner.calls).toHaveLength(1))
-    expect(runner.calls[0].options?.attachments).toEqual(bridge.downloads)
-  })
-
-  it('turns a failed download into per-attachment errors instead of failing the run', async () => {
-    bridge.downloads = new Error('missing access')
-    const attachments = [{ id: 'a1', name: 'pic.png', size: 10 }]
-    await deliver(message('m1', 'look', { attachments }))
-    await vi.waitFor(() => expect(runner.calls).toHaveLength(1))
-    expect(runner.calls[0].options?.attachments).toEqual([
-      { id: 'a1', name: 'pic.png', error: 'missing access' },
-    ])
-  })
-
-  it('skips attachment downloads when disabled', async () => {
-    relay = new RelayController(
-      bridge,
-      runner,
-      paths,
-      { resumeByChannel: true, replayMaxAgeMs: 0, downloadAttachments: false },
-      { now: () => clock, log: () => {} },
-    )
-    bridge.downloads = new Error('should not be called')
-    await deliver(message('m1', 'look', { attachments: [{ id: 'a1', name: 'p', size: 1 }] }))
-    await vi.waitFor(() => expect(runner.calls).toHaveLength(1))
-    expect(runner.calls[0].options?.attachments).toEqual([])
-  })
-
-  it('replays fresh pending messages and retires stale ones and old commands', async () => {
+  it('never re-runs messages left pending by a previous process', async () => {
     const fresh = message('fresh')
     const cmd = message('cmd', '!stop')
     clock -= 3 * 60 * 60 * 1000
@@ -268,15 +279,18 @@ describe('RelayController', () => {
     clock += 3 * 60 * 60 * 1000
     for (const item of [old, fresh, cmd]) await appendQueuedMessage(item, paths)
 
-    await relay.replayPending([old, fresh, cmd])
-    await vi.waitFor(() => expect(runner.calls).toHaveLength(1))
-    expect(runner.calls.map(call => call.message.id)).toEqual(['fresh'])
-    expect(status('old')).toBe('handled')
-    expect(status('cmd')).toBe('handled')
-    expect(bridge.reactions).toEqual([])
+    expect(await relay.discardPending()).toBe(3)
+    await tick()
+    await relay.whenIdle('chan')
+    expect(runner.calls).toEqual([])
+    expect(bridge.sent).toEqual([])
+    expect(['old', 'fresh', 'cmd'].map(status)).toEqual(['handled', 'handled', 'handled'])
+    expect(logs).toEqual([
+      'retired 3 pending message(s) from a previous run without executing them',
+    ])
   })
 
-  it('shutdown cancels the run but leaves the message pending for replay', async () => {
+  it('shutdown cancels the run; what it leaves pending is retired by the next start', async () => {
     await deliver(message('m1'))
     await deliver(message('m2'))
     await relay.shutdown(1000)
@@ -286,5 +300,11 @@ describe('RelayController', () => {
     expect(bridge.sent).toEqual([])
     expect(status('m1')).toBe('pending')
     expect(status('m2')).toBe('pending')
+
+    const next = new RelayController(bridge, runner, paths, { resumeByChannel: true }, { log: () => {} })
+    expect(await next.discardPending()).toBe(2)
+    expect(runner.calls).toHaveLength(1)
+    expect(status('m1')).toBe('handled')
+    expect(status('m2')).toBe('handled')
   })
 })

@@ -1,57 +1,81 @@
-import { AgyRunner, agyOptionsFromEnv, type RunOptions } from './agy.js'
 import {
   controlHelpText,
   formatDuration,
   parseControlCommand,
-  partitionReplay,
   type ControlCommand,
 } from './control.js'
 import { DiscordBridge } from './discord.js'
-import { parseBoolean, parseNonNegativeInt } from './env.js'
-import { warnUnsafeBotMode } from './safety.js'
+import {
+  HttpAgyRunner,
+  RunnerError,
+  runnerOptionsFromEnv,
+  type RunFailureKind,
+  type RunOptions,
+} from './runner-client.js'
+import { assertNoLegacyEnvFile, loadBotToken } from './secret.js'
 import { installShutdownHandlers } from './shutdown.js'
 import {
   acquireProcessLock,
+  assertStartableAccess,
   getStatePaths,
-  listPendingMessages,
-  loadStateEnv,
+  loadAccess,
+  markAllPendingHandled,
   markMessageHandled,
   markMessagesHandled,
-  pruneOldFiles,
 } from './state.js'
-import type { LocalAttachment, QueuedMessage, StatePaths } from './types.js'
+import type { QueuedMessage, StatePaths } from './types.js'
 
 const LABEL = 'agy-discord relay'
 const RUNNER_NAME = 'agy'
 const QUEUED_REACTION = '⏳'
 const TYPING_INTERVAL_MS = 9000
 const SHUTDOWN_GRACE_MS = 2500
-const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
-const DEFAULT_REPLAY_MAX_AGE_MS = 60 * 60 * 1000
 
-// Abort reasons. A shutdown leaves the message pending so a restart can
-// replay it; a user !stop marks it handled.
+// Abort reasons. A shutdown leaves the message pending; the next start retires
+// it without running it. A user !stop marks it handled right away.
 const ABORT_SHUTDOWN = 'shutdown'
 const ABORT_STOP = 'stop'
 
 export type RelayBridge = Pick<
   DiscordBridge,
-  'sendMessage' | 'sendTyping' | 'react' | 'unreact' | 'downloadAttachmentFiles'
+  'sendMessage' | 'sendTyping' | 'react' | 'unreact'
 >
 
 export type RelayRunner = {
   runForMessage(
     message: QueuedMessage,
     options?: RunOptions,
-  ): Promise<{ text: string; filePaths: string[] }>
+  ): Promise<{ text: string; deniedCount?: number; status?: string }>
   forgetThread(chatId: string): Promise<void>
   currentThread(chatId: string): string | undefined
 }
 
 export type RelayOptions = {
   resumeByChannel: boolean
-  replayMaxAgeMs: number
-  downloadAttachments: boolean
+}
+
+// The only texts a failed run can put into Discord. They never include agy's
+// stdout/stderr or the underlying error message, only the failure kind.
+const FAILURE_TEXT: Partial<Record<FailureKind, string>> = {
+  unreachable: 'agy の実行役に接続できませんでした。',
+  timeout: 'agy の実行が時間内に終わりませんでした。',
+  agy_timeout: 'agy の実行が時間内に終わりませんでした。',
+  busy: '実行役が別の依頼を処理中です。少し待ってから送り直してください。',
+}
+const DEFAULT_FAILURE_TEXT = 'agy の実行に失敗しました。'
+
+type FailureKind = RunFailureKind | 'internal'
+
+export function failureKind(err: unknown): FailureKind {
+  return err instanceof RunnerError ? err.kind : 'internal'
+}
+
+export function failureReply(kind: FailureKind): string {
+  return `${FAILURE_TEXT[kind] ?? DEFAULT_FAILURE_TEXT}（種類: ${kind}）`
+}
+
+export function deniedNotice(count: number): string {
+  return `（許可されていない操作が ${count} 件あり、実行されませんでした）`
 }
 
 type ActiveRun = {
@@ -71,20 +95,6 @@ type ChannelState = {
   resetRequested: boolean
   // Messages we put the queued reaction on, so it can be taken off again.
   reacted: Set<string>
-}
-
-export function relayOptionsFromEnv(
-  resumeByChannel: boolean,
-  env: NodeJS.ProcessEnv = process.env,
-): RelayOptions {
-  return {
-    resumeByChannel,
-    replayMaxAgeMs: parseNonNegativeInt(
-      env.AGY_DISCORD_REPLAY_MAX_AGE_MS,
-      DEFAULT_REPLAY_MAX_AGE_MS,
-    ),
-    downloadAttachments: parseBoolean(env.AGY_DISCORD_RELAY_DOWNLOAD_ATTACHMENTS, true),
-  }
 }
 
 // Owns the per-channel run queues. Runs within one channel are serial; control
@@ -112,7 +122,7 @@ export class RelayController {
     const command = parseControlCommand(message.content)
     if (command) {
       const task = this.runControl(command, message).catch(err => {
-        this.log(`control command failed: ${err}`)
+        this.log(`control command failed: ${errorLabel(err)}`)
       })
       this.controlTasks.add(task)
       void task.finally(() => this.controlTasks.delete(task))
@@ -121,24 +131,18 @@ export class RelayController {
     this.enqueue(message, true)
   }
 
-  // Re-queue messages left pending by a previous process. Stale ones and
-  // leftover control commands are marked handled instead of re-run.
-  async replayPending(messages: QueuedMessage[]): Promise<void> {
-    const { replay, stale } = partitionReplay(messages, this.now(), this.options.replayMaxAgeMs)
-    const runnable = replay.filter(message => !parseControlCommand(message.content))
-    const dropped = [...stale, ...replay.filter(message => parseControlCommand(message.content))]
-    if (dropped.length > 0) {
-      await markMessagesHandled(
-        dropped.map(message => message.id),
-        this.paths,
-      )
-      this.log(`skipped ${dropped.length} stale pending message(s) instead of replaying them`)
+  // Messages left pending by a previous process are never run again: a
+  // restart must not re-execute a request nobody is watching any more.
+  async discardPending(): Promise<number> {
+    const discarded = await markAllPendingHandled(this.paths)
+    if (discarded > 0) {
+      this.log(`retired ${discarded} pending message(s) from a previous run without executing them`)
     }
-    for (const message of runnable) this.enqueue(message, false)
+    return discarded
   }
 
-  // Cancel in-flight runs (killing their processes) and wait briefly for them
-  // to settle. Unstarted and cancelled messages stay pending for replay.
+  // Cancel in-flight runs and wait briefly for them to settle. Unstarted and
+  // cancelled messages stay pending and are retired by the next start.
   async shutdown(graceMs = SHUTDOWN_GRACE_MS): Promise<void> {
     this.stopping = true
     const running: Promise<void>[] = []
@@ -226,28 +230,35 @@ export class RelayController {
 
     try {
       void this.bridge.sendTyping(message.chatId).catch(() => {})
-      const attachments = await this.fetchAttachments(message)
-      const result = await this.runner.runForMessage(message, {
-        signal: controller.signal,
-        attachments,
+      const result = await this.runner.runForMessage(message, { signal: controller.signal })
+      const denied = result.deniedCount ?? 0
+      this.log(
+        `run finished message=${message.messageId} status=${result.status ?? 'unknown'} denied=${denied}`,
+      )
+      const notice = denied > 0 ? deniedNotice(denied) : ''
+      await this.bridge.sendMessage({
+        chatId: message.chatId,
+        text: [result.text, notice].filter(Boolean).join('\n\n'),
+        replyTo: message.messageId,
       })
-      await this.sendResult(message, result.text, result.filePaths)
       await markMessageHandled(message.id, this.paths)
     } catch (err) {
       const reason = controller.signal.aborted ? controller.signal.reason : undefined
-      // Shutdown: leave it pending so the next process can replay it.
+      // Shutdown: leave it pending; the next start retires it unexecuted.
       if (reason === ABORT_SHUTDOWN) return
       // !stop already told the user; just close the message out.
       if (reason !== ABORT_STOP) {
-        const text = err instanceof Error ? err.message : String(err)
+        // Log and report the kind only: never the error text or any output.
+        const kind = failureKind(err)
+        this.log(`run failed message=${message.messageId} kind=${kind}`)
         await this.bridge
           .sendMessage({
             chatId: message.chatId,
-            text: `${RUNNER_NAME} run failed: ${trimForDiscord(text)}`,
+            text: failureReply(kind),
             replyTo: message.messageId,
           })
-          .catch(sendErr => {
-            this.log(`failed to report error: ${sendErr}`)
+          .catch(() => {
+            this.log(`could not report failure message=${message.messageId}`)
           })
       }
       await markMessageHandled(message.id, this.paths)
@@ -260,42 +271,9 @@ export class RelayController {
       if (channel.resetRequested) {
         channel.resetRequested = false
         await this.runner.forgetThread(message.chatId).catch(err => {
-          this.log(`failed to reset conversation: ${err}`)
+          this.log(`failed to reset conversation: ${errorLabel(err)}`)
         })
       }
-    }
-  }
-
-  private async fetchAttachments(message: QueuedMessage): Promise<LocalAttachment[]> {
-    if (!this.options.downloadAttachments || message.attachments.length === 0) return []
-    try {
-      const files = await this.bridge.downloadAttachmentFiles(message.chatId, message.messageId)
-      pruneOldFiles(this.paths.inboxDir, INBOX_MAX_AGE_MS, this.now())
-      return files
-    } catch (err) {
-      const error = err instanceof Error ? err.message : String(err)
-      return message.attachments.map(item => ({ id: item.id, name: item.name, error }))
-    }
-  }
-
-  // Deliver the run result, falling back to a text-only reply if attaching
-  // fails — a bad file must not swallow the answer itself.
-  private async sendResult(message: QueuedMessage, text: string, files: string[]): Promise<void> {
-    try {
-      await this.bridge.sendMessage({
-        chatId: message.chatId,
-        text,
-        replyTo: message.messageId,
-        files: files.length > 0 ? files : undefined,
-      })
-    } catch (err) {
-      if (files.length === 0) throw err
-      this.log(`attaching ${files.length} file(s) failed, retrying text-only: ${err}`)
-      await this.bridge.sendMessage({
-        chatId: message.chatId,
-        text: `${text}\n\n(${files.length} generated file(s) could not be attached)`,
-        replyTo: message.messageId,
-      })
     }
   }
 
@@ -397,30 +375,20 @@ export class RelayController {
 
 export async function runRelay(): Promise<void> {
   const paths = getStatePaths()
-  loadStateEnv(paths)
-
-  const token = process.env.DISCORD_BOT_TOKEN
-  if (!token) {
-    throw new Error(
-      `DISCORD_BOT_TOKEN is required. Set it in ${paths.envFile} or the process environment.`,
-    )
-  }
+  assertNoLegacyEnvFile(paths)
+  assertStartableAccess(loadAccess(paths))
+  const token = loadBotToken()
 
   const lock = acquireProcessLock(paths.botPidFile, LABEL)
   const bridge = new DiscordBridge(token, paths)
-  const agyOptions = agyOptionsFromEnv()
-  warnUnsafeBotMode(agyOptions)
-  const runner = new AgyRunner(agyOptions, paths)
-  const relay = new RelayController(
-    bridge,
-    runner,
-    paths,
-    relayOptionsFromEnv(agyOptions.resumeByChannel),
-  )
+  const runnerOptions = runnerOptionsFromEnv()
+  const runner = new HttpAgyRunner(runnerOptions, paths)
+  const relay = new RelayController(bridge, runner, paths, {
+    resumeByChannel: runnerOptions.resumeByChannel,
+  })
 
-  pruneOldFiles(paths.inboxDir, INBOX_MAX_AGE_MS)
+  await relay.discardPending()
   bridge.on('message', message => relay.handle(message as QueuedMessage))
-  await relay.replayPending(listPendingMessages(100, paths))
 
   installShutdownHandlers({
     label: LABEL,
@@ -447,7 +415,7 @@ function preview(value: string, limit = 80): string {
   return oneLine.length > limit ? `${oneLine.slice(0, limit)}…` : oneLine
 }
 
-function trimForDiscord(value: string): string {
-  const trimmed = value.replace(/\s+/g, ' ').trim()
-  return trimmed.length > 1500 ? `${trimmed.slice(0, 1500)}...` : trimmed
+// Error class name only, for logs: messages can carry user or tool text.
+function errorLabel(err: unknown): string {
+  return err instanceof Error ? err.name : typeof err
 }

@@ -4,9 +4,11 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   appendQueuedMessage,
+  assertStartableAccess,
   getStatePaths,
   liveLockOwner,
   loadAccess,
+  markAllPendingHandled,
   markMessageHandled,
   markMessagesHandled,
   pruneOldFiles,
@@ -31,8 +33,39 @@ describe('loadAccess', () => {
 
   it('returns defaults when the file is missing', () => {
     const access = loadAccess(getStatePaths(dir))
-    expect(access.dmPolicy).toBe('pairing')
+    expect(access.dmPolicy).toBe('disabled')
     expect(access.channels).toEqual({})
+  })
+
+  it('keeps DMs disabled for an unknown or missing dmPolicy', () => {
+    expect(loadAccess(writeAccess({ dmPolicy: 'open' })).dmPolicy).toBe('disabled')
+    expect(loadAccess(writeAccess({ channels: {} })).dmPolicy).toBe('disabled')
+    expect(loadAccess(writeAccess({ dmPolicy: 'allowlist' })).dmPolicy).toBe('allowlist')
+  })
+
+  it('refuses to start with a channel whose allowUsers is empty', () => {
+    const access = loadAccess(
+      writeAccess({
+        channels: { '10001': { allowUsers: ['20001'] }, '10002': { allowUsers: [] }, '10003': {} },
+      }),
+    )
+    expect(() => assertStartableAccess(access)).toThrow(/10002, 10003.*empty allowUsers/)
+    expect(() =>
+      assertStartableAccess({
+        channels: { '10001': { requireMention: true, allowUsers: ['20001'] } },
+      }),
+    ).not.toThrow()
+    expect(() => assertStartableAccess({ channels: {} })).not.toThrow()
+  })
+
+  it('refuses to start with placeholder or non-numeric IDs', () => {
+    const channel = (id: string, user: string) => ({
+      channels: { [id]: { requireMention: true, allowUsers: [user] } },
+    })
+    expect(() => assertStartableAccess(channel('REPLACE_WITH_CHANNEL_ID', '20001'))).toThrow(
+      /not a numeric Discord ID/,
+    )
+    expect(() => assertStartableAccess(channel('10001', '*'))).toThrow(/not a numeric Discord ID/)
   })
 
   it('normalizes hand-edited channel entries missing fields', () => {
@@ -75,6 +108,16 @@ describe('queue and housekeeping helpers', () => {
     source: 'discord' as const,
     attachments: [],
     status: 'pending' as const,
+  })
+
+  it('retires every pending message at once', async () => {
+    const paths = getStatePaths(dir)
+    for (const id of ['a', 'b', 'c']) await appendQueuedMessage(queued(id), paths)
+    await markMessageHandled('b', paths)
+
+    expect(await markAllPendingHandled(paths)).toBe(2)
+    expect(readQueue(paths).map(item => item.status)).toEqual(['handled', 'handled', 'handled'])
+    expect(await markAllPendingHandled(paths)).toBe(0)
   })
 
   it('marks several messages handled in one pass', async () => {
@@ -145,5 +188,22 @@ describe('concurrent queue updates', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('getStatePaths', () => {
+  it('lets the environment move the access file and pid file out of the state dir', () => {
+    const paths = getStatePaths(undefined, {
+      AGY_DISCORD_ACCESS_FILE: '/config/access.json',
+      AGY_DISCORD_PID_FILE: '/run/agy-bridge/bot.pid',
+    })
+    expect(paths.accessFile).toBe('/config/access.json')
+    expect(paths.botPidFile).toBe('/run/agy-bridge/bot.pid')
+    expect(paths.queueFile).toBe(join(paths.stateDir, 'queue.json'))
+  })
+
+  it('ignores those overrides for an explicit state dir', () => {
+    const paths = getStatePaths('/tmp/state', { AGY_DISCORD_ACCESS_FILE: '/config/access.json' })
+    expect(paths.accessFile).toBe(join('/tmp/state', 'access.json'))
   })
 })

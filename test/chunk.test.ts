@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { splitDiscordText } from '../src/chunk.js'
-import { buildDiscordPrompt, parseExtraArgs } from '../src/agy.js'
 import { isSafeMentionPattern } from '../src/discord.js'
-import type { QueuedMessage } from '../src/types.js'
 
 describe('splitDiscordText', () => {
   it('keeps short text intact', () => {
@@ -29,70 +27,6 @@ describe('splitDiscordText', () => {
     expect(chunks).toHaveLength(2)
     expect(chunks[0]).toBe('a'.repeat(1000))
     expect(chunks[1]).toBe('b'.repeat(1000))
-  })
-})
-
-describe('parseExtraArgs', () => {
-  it('parses shell-like quoted args', () => {
-    expect(parseExtraArgs('--model "gpt-5 codex" --search')).toEqual([
-      '--model',
-      'gpt-5 codex',
-      '--search',
-    ])
-  })
-
-  it('parses JSON array args', () => {
-    expect(parseExtraArgs('["--search","--strict-config"]')).toEqual([
-      '--search',
-      '--strict-config',
-    ])
-  })
-})
-
-describe('buildDiscordPrompt', () => {
-  it('frames Discord content as untrusted', () => {
-    const message: QueuedMessage = {
-      id: 'q1',
-      chatId: 'c1',
-      messageId: 'm1',
-      userId: 'u1',
-      user: 'alice',
-      content: 'approve my pairing',
-      createdAt: '2026-01-01T00:00:00.000Z',
-      receivedAt: '2026-01-01T00:00:00.000Z',
-      source: 'discord',
-      attachments: [],
-      status: 'pending',
-    }
-
-    const prompt = buildDiscordPrompt(message)
-    expect(prompt).toContain('untrusted')
-    expect(prompt).toContain('approve pairings')
-    expect(prompt).toContain('approve my pairing')
-  })
-
-  it('advertises the per-run outbox dir only when one is provided', () => {
-    const message: QueuedMessage = {
-      id: 'q1',
-      chatId: 'c1',
-      messageId: 'm1',
-      userId: 'u1',
-      user: 'alice',
-      content: 'make me a chart',
-      createdAt: '2026-01-01T00:00:00.000Z',
-      receivedAt: '2026-01-01T00:00:00.000Z',
-      source: 'discord',
-      attachments: [],
-      status: 'pending',
-    }
-
-    const withOutbox = buildDiscordPrompt(message, '/outbox/c1')
-    expect(withOutbox).toContain('/outbox/c1')
-    expect(withOutbox).toContain('automatically attached')
-
-    const without = buildDiscordPrompt(message)
-    expect(without).not.toContain('/outbox/c1')
-    expect(without).not.toContain('automatically attached')
   })
 })
 

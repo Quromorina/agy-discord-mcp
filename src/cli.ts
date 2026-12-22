@@ -2,25 +2,22 @@
 import { fileURLToPath } from 'node:url'
 import { accessSync, constants, realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { createInterface } from 'node:readline/promises'
-import spawn from 'cross-spawn'
-import { agyOptionsFromEnv } from './agy.js'
+import { runnerOptionsFromEnv } from './runner-client.js'
+import { DEFAULT_TOKEN_FILE, legacyEnvFiles } from './secret.js'
 import {
   approvePendingCode,
   defaultAccess,
-  ensureStateDir,
   getStatePaths,
   liveLockOwner,
   loadAccess,
-  loadStateEnv,
   saveAccess,
-  writeToken,
 } from './state.js'
 import { runMcpServer } from './mcp.js'
-import { relayOptionsFromEnv, runRelay } from './relay.js'
+import { runRelay } from './relay.js'
 import type { DmPolicy } from './types.js'
 
-const DISCORD_BOT_PERMISSIONS = '274878008384'
+// View Channel (1024) + Send Messages (2048) + Read Message History (65536).
+const DISCORD_BOT_PERMISSIONS = '68608'
 
 async function main(): Promise<void> {
   const [command = 'mcp', ...args] = process.argv.slice(2)
@@ -33,11 +30,12 @@ async function main(): Promise<void> {
       await runRelay()
       return
     case 'init':
-      await initCommand()
-      return
     case 'configure':
-      await configure(args)
-      return
+      // The token is never written to disk by this build.
+      throw new Error(
+        `"${command}" is disabled: the bot token is not stored in a .env file. ` +
+          `Provide it as a secret file (DISCORD_BOT_TOKEN_FILE, default ${DEFAULT_TOKEN_FILE}).`,
+      )
     case 'access':
       await accessCommand(args)
       return
@@ -57,70 +55,6 @@ async function main(): Promise<void> {
       return
     default:
       throw new Error(`Unknown command: ${command}`)
-  }
-}
-
-async function initCommand(): Promise<void> {
-  const paths = getStatePaths()
-  ensureStateDir(paths)
-  loadStateEnv(paths)
-
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    process.stdout.write(`agy-discord-mcp init\nstate directory: ${paths.stateDir}\n\n`)
-    const tokenPrompt = process.env.DISCORD_BOT_TOKEN
-      ? 'Discord bot token (leave blank to keep the current token): '
-      : 'Discord bot token: '
-    const token = (await rl.question(tokenPrompt)).trim()
-    if (token) {
-      writeToken(token, paths)
-      process.stdout.write(`Wrote token to ${paths.envFile}\n`)
-    } else if (!process.env.DISCORD_BOT_TOKEN) {
-      process.stdout.write('No token saved. Run configure before starting bot or mcp mode.\n')
-    }
-
-    const clientId = (await rl.question('Discord application/client ID (optional): ')).trim()
-    if (clientId) {
-      process.stdout.write(`\nInvite URL:\n${buildInviteUrl(clientId)}\n`)
-    }
-
-    process.stdout.write(
-      '\nNext commands:\n  agy-discord-mcp doctor\n  agy-discord-mcp bot\n',
-    )
-  } finally {
-    rl.close()
-  }
-}
-
-async function configure(args: string[]): Promise<void> {
-  const paths = getStatePaths()
-  const token = await tokenFromConfigureArgs(args)
-  writeToken(token, paths)
-  process.stdout.write(`Wrote token to ${paths.envFile}\n`)
-}
-
-async function tokenFromConfigureArgs(args: string[]): Promise<string> {
-  const tokenEnvIndex = args.indexOf('--token-env')
-  if (tokenEnvIndex >= 0) {
-    const envName = args[tokenEnvIndex + 1]
-    if (!envName) {
-      throw new Error('Usage: agy-discord-mcp configure --token-env <env-var-name>')
-    }
-    const token = process.env[envName]
-    if (!token) throw new Error(`${envName} is not set`)
-    return token
-  }
-
-  const token = args[0]
-  if (token) return token
-
-  const rl = createInterface({ input: process.stdin, output: process.stdout })
-  try {
-    const pasted = (await rl.question('Discord bot token: ')).trim()
-    if (!pasted) throw new Error('No token provided')
-    return pasted
-  } finally {
-    rl.close()
   }
 }
 
@@ -177,10 +111,15 @@ async function accessCommand(args: string[]): Promise<void> {
       const channelId = rest[0]
       if (!channelId) {
         throw new Error(
-          'Usage: agy-discord-mcp access allow-channel <channel-id> [--no-mention] [--allow-user <user-id>...]',
+          'Usage: agy-discord-mcp access allow-channel <channel-id> --allow-user <user-id>... [--no-mention]',
         )
       }
       const allowUsers = valuesAfter(rest, '--allow-user')
+      if (allowUsers.length === 0) {
+        throw new Error(
+          'allow-channel needs at least one --allow-user <user-id>: a channel without allowUsers is refused at startup.',
+        )
+      }
       access.channels[channelId] = {
         requireMention: !rest.includes('--no-mention'),
         allowUsers,
@@ -282,8 +221,8 @@ export function buildConfigSnippet(options: { useNpx?: boolean; cliPath?: string
 
 ${JSON.stringify(snippet, null, 2)}
 
-# Token can live in ${getStatePaths().envFile}, or add an "env" block to the
-# discord server above, e.g. "env": { "DISCORD_BOT_TOKEN": "..." }.
+# The relay containers never load this. Use it only for a separate, interactive
+# agy session; the token comes from DISCORD_BOT_TOKEN_FILE or DISCORD_BOT_TOKEN.
 `
 }
 
@@ -304,55 +243,36 @@ export type DoctorReport = {
   checks: Record<string, DoctorCheck>
 }
 
-export function collectDoctorReport(): DoctorReport {
+export function collectDoctorReport(env: NodeJS.ProcessEnv = process.env): DoctorReport {
   const paths = getStatePaths()
-  loadStateEnv(paths)
-  const agyOptions = agyOptionsFromEnv()
-  const relayOptions = relayOptionsFromEnv(agyOptions.resumeByChannel)
   const relayPid = liveLockOwner(paths.botPidFile)
+  const tokenFile = env.DISCORD_BOT_TOKEN_FILE?.trim() || DEFAULT_TOKEN_FILE
+  const legacy = legacyEnvFiles(paths).filter(exists)
+  const tokenSource = exists(tokenFile) ? 'file' : env.DISCORD_BOT_TOKEN ? 'env' : 'missing'
+  const runner = checkRunnerConfig(env)
   const checks: Record<string, DoctorCheck> = {
     node: checkNodeVersion(),
-    agy: checkAgyCommand(agyOptions.command),
     stateDir: {
       ok: exists(paths.stateDir),
       path: paths.stateDir,
       message: exists(paths.stateDir) ? 'present' : 'missing',
     },
-    envFile: {
-      ok: exists(paths.envFile),
-      path: paths.envFile,
-      message: exists(paths.envFile) ? 'present' : 'missing',
-    },
+    // Presence only: doctor never opens the token file.
     discordToken: {
-      ok: Boolean(process.env.DISCORD_BOT_TOKEN),
-      value: process.env.DISCORD_BOT_TOKEN ? 'set' : 'missing',
+      ok: tokenSource !== 'missing',
+      value: tokenSource,
+    },
+    legacyEnvFile: {
+      ok: legacy.length === 0,
+      value: legacy.length === 0 ? 'absent' : legacy.join(', '),
+      message: legacy.length === 0 ? undefined : 'remove it; the bot refuses to start while it exists',
     },
     accessFile: {
       ok: exists(paths.accessFile),
       path: paths.accessFile,
       message: exists(paths.accessFile) ? 'present' : 'missing',
     },
-    workdir: {
-      ok: exists(agyOptions.workdir),
-      path: agyOptions.workdir,
-      message: exists(agyOptions.workdir) ? 'present' : 'missing',
-    },
-    sandbox: {
-      ok: true,
-      value: agyOptions.sandbox ? 'on' : 'off',
-    },
-    deliverablesDir: {
-      ok: true,
-      path: agyOptions.imagesDir,
-    },
-    relayDownloadAttachments: {
-      ok: true,
-      value: relayOptions.downloadAttachments ? 'on' : 'off',
-    },
-    replayMaxAge: {
-      ok: true,
-      value: relayOptions.replayMaxAgeMs > 0 ? `${relayOptions.replayMaxAgeMs}ms` : 'off',
-    },
+    runner,
     relay: {
       ok: true,
       value: relayPid ? `running (pid ${relayPid})` : 'not running',
@@ -360,8 +280,26 @@ export function collectDoctorReport(): DoctorReport {
   }
 
   return {
-    ok: checks.node.ok && checks.agy.ok && checks.discordToken.ok && checks.workdir.ok,
+    ok:
+      checks.node.ok &&
+      checks.discordToken.ok &&
+      checks.legacyEnvFile.ok &&
+      checks.accessFile.ok &&
+      checks.runner.ok,
     checks,
+  }
+}
+
+function checkRunnerConfig(env: NodeJS.ProcessEnv): DoctorCheck {
+  try {
+    const options = runnerOptionsFromEnv(env)
+    return {
+      ok: true,
+      value: options.runnerUrl,
+      message: `timeout ${options.timeoutMs}ms, resume ${options.resumeByChannel ? 'on' : 'off'}`,
+    }
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : 'invalid' }
   }
 }
 
@@ -387,7 +325,7 @@ export function buildInviteUrl(clientId: string): string {
   const params = new URLSearchParams({
     client_id: clientId,
     permissions: DISCORD_BOT_PERMISSIONS,
-    scope: 'bot applications.commands',
+    scope: 'bot',
   })
   return `https://discord.com/oauth2/authorize?${params.toString()}`
 }
@@ -397,9 +335,7 @@ function printHelp(): void {
 
 Commands:
   mcp                     Run the Discord MCP server over stdio
-  bot                     Run Discord -> agy --print relay mode
-  init                    Interactive first-run setup
-  configure [token]       Store DISCORD_BOT_TOKEN in the state .env file
+  bot                     Run the Discord relay (sends prompts to agy-runner)
   access <command>        Manage local allowlist and pairing
   invite-url <client-id>  Print a Discord bot invite URL
   print-config [--npx]    Print an agy mcpServers JSON config snippet
@@ -418,7 +354,7 @@ function printAccessHelp(): void {
   policy <pairing|allowlist|disabled>
   allow-user <discord-user-id>
   remove-user <discord-user-id>
-  allow-channel <channel-id> [--no-mention] [--allow-user <user-id>...]
+  allow-channel <channel-id> --allow-user <user-id>... [--no-mention]
   remove-channel <channel-id>
   ack <emoji|off>
   mention-pattern <list|add|remove> [regex]
@@ -444,30 +380,6 @@ function checkNodeVersion(): DoctorCheck {
     message: major >= 20 ? undefined : 'Node.js 20 or newer is required',
   }
 }
-
-function checkAgyCommand(command: string): DoctorCheck {
-  const result = spawn.sync(command, ['--version'], {
-    encoding: 'utf8',
-    timeout: 3000,
-    windowsHide: true,
-  })
-
-  if (result.error) {
-    return { ok: false, value: command, message: result.error.message }
-  }
-
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim().split(/\r?\n/)[0]
-  if (result.status === 0) {
-    return { ok: true, value: output || command }
-  }
-
-  return {
-    ok: false,
-    value: command,
-    message: `exited with status ${result.status ?? 'unknown'}`,
-  }
-}
-
 
 function exists(path: string): boolean {
   try {
