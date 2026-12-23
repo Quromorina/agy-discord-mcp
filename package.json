@@ -19,7 +19,7 @@
     "dev:bot": "tsx src/cli.ts bot",
     "prepublishOnly": "npm run typecheck && npm test && npm run build",
     "test": "vitest run",
-    "test:runner": "python3 -m unittest discover -s runner -v",
+    "test:runner": "python3 -m unittest discover -s runner -v && python3 -m unittest discover -s github-broker -v",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "repository": {
