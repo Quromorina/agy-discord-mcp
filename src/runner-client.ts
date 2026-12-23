@@ -1,3 +1,12 @@
+import { randomBytes } from 'node:crypto'
+import {
+  isRejectKind,
+  MAX_FILES,
+  SAFE_FILE_NAME,
+  type OutboundListing,
+  type ReceivedFile,
+  type RejectKind,
+} from './attachments.js'
 import { optional, parseBoolean, parsePositiveInt } from './env.js'
 import { buildDiscordPrompt } from './prompt.js'
 import { loadThreads, removeThread, saveThread } from './state.js'
@@ -11,6 +20,7 @@ export const RUN_FAILURE_KINDS = [
   'timeout',
   'busy',
   'bad_request',
+  'bad_attachment',
   'agy_exit',
   'agy_timeout',
   'bad_output',
@@ -34,6 +44,8 @@ export class RunnerError extends Error {
 export type RunOptions = {
   // Aborting drops the HTTP request; the runner kills agy when it notices.
   signal?: AbortSignal
+  // Attachments the bridge already downloaded into the shared inbox.
+  attachments?: ReceivedFile[]
 }
 
 export type RunResult = {
@@ -41,12 +53,19 @@ export type RunResult = {
   conversationId?: string
   status?: string
   deniedCount: number
+  // Set when sending files back is on: names the runner's outbox folder.
+  requestId?: string
+  // Files the runner accepted from agy's outbox, and why it refused others.
+  files: OutboundListing[]
+  filesRejected: RejectKind[]
 }
 
 export type HttpAgyRunnerOptions = {
   runnerUrl: string
   timeoutMs: number
   resumeByChannel: boolean
+  // Ask the runner to collect files from "outbox/<request id>/" after a run.
+  outbound?: boolean
 }
 
 export const DEFAULT_RUNNER_URL = 'http://agy-runner:8765/run'
@@ -93,9 +112,16 @@ export class HttpAgyRunner {
     if (signal?.aborted) throw new RunnerError('cancelled')
 
     const previous = this.currentThread(message.chatId)
+    const requestId = this.options.outbound ? randomBytes(8).toString('hex') : undefined
+    const attachmentPaths = (runOptions.attachments ?? []).map(file => file.path)
     const body = JSON.stringify({
-      prompt: buildDiscordPrompt(message),
+      prompt: buildDiscordPrompt(message, undefined, {
+        attachmentPaths,
+        outboxDir: requestId ? `outbox/${requestId}` : undefined,
+      }),
       ...(previous ? { conversation_id: previous } : {}),
+      ...(requestId ? { request_id: requestId } : {}),
+      ...(attachmentPaths.length > 0 ? { attachments: attachmentPaths } : {}),
     })
 
     const timeout = AbortSignal.timeout(this.options.timeoutMs + HTTP_GRACE_MS)
@@ -135,13 +161,20 @@ export class HttpAgyRunner {
 
     const deniedCount = Array.isArray(result.denied_actions) ? result.denied_actions.length : 0
     const response = typeof result.response === 'string' ? result.response.trim() : ''
-    if (!response && deniedCount === 0) throw new RunnerError('empty_response')
+    const files = requestId ? outboundListing(result.files) : []
+    const filesRejected = requestId ? rejectKinds(result.files_rejected) : []
+    if (!response && deniedCount === 0 && files.length === 0) {
+      throw new RunnerError('empty_response')
+    }
 
     return {
       text: response,
       conversationId: conversationId ?? previous,
       status: statusLabel(result.status),
       deniedCount,
+      requestId,
+      files,
+      filesRejected,
     }
   }
 
@@ -179,6 +212,7 @@ function runnerFailureKind(value: unknown): RunFailureKind {
   const reported: readonly RunFailureKind[] = [
     'busy',
     'bad_request',
+    'bad_attachment',
     'agy_exit',
     'agy_timeout',
     'bad_output',
@@ -188,6 +222,25 @@ function runnerFailureKind(value: unknown): RunFailureKind {
     'cancelled',
   ]
   return reported.find(kind => kind === value) ?? 'runner_error'
+}
+
+// What the runner says it collected. Shape-checked here; the files themselves
+// are checked again when they are read.
+function outboundListing(value: unknown): OutboundListing[] {
+  if (!Array.isArray(value)) return []
+  const out: OutboundListing[] = []
+  for (const item of value.slice(0, MAX_FILES)) {
+    const entry = asObject(item)
+    if (!entry || typeof entry.name !== 'string' || !SAFE_FILE_NAME.test(entry.name)) continue
+    const size = typeof entry.size === 'number' && Number.isFinite(entry.size) ? entry.size : 0
+    out.push({ name: entry.name, size })
+  }
+  return out
+}
+
+function rejectKinds(value: unknown): RejectKind[] {
+  if (!Array.isArray(value)) return []
+  return value.slice(0, 50).filter(isRejectKind)
 }
 
 // agy's status is logged, so keep it to a short identifier.

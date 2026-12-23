@@ -26,8 +26,8 @@ RUN set -eu; \
 # The binary is root-owned and the root filesystem is mounted read-only at run
 # time, so agy cannot replace itself. Runs happen as an unprivileged user.
 RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin agy \
- && mkdir -p /work /home/agy/.gemini/antigravity-cli \
- && chown -R agy:agy /work /home/agy \
+ && mkdir -p /work /inbox /outbox /home/agy/.gemini/antigravity-cli \
+ && chown -R agy:agy /work /inbox /outbox /home/agy \
  && git config --system user.name "agy-runner" \
  && git config --system user.email "agy-runner@localhost" \
  && git config --system --add safe.directory /work

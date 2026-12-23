@@ -251,6 +251,266 @@ class RunnerTest(unittest.TestCase):
         self.set_mode("ok")
         self.assertEqual(self.request("POST", "/run", {"prompt": "third"})[0], 200)
 
+    def test_without_file_volumes_the_request_fields_change_nothing(self):
+        status, body, _ = self.request("POST", "/run", {"prompt": "hi", "request_id": "req1"})
+        self.assertEqual(status, 200)
+        self.assertEqual((body["result"]["files"], body["result"]["files_rejected"]), ([], []))
+        self.assertFalse(os.path.exists(os.path.join(self.work, "outbox")))
+        status, body, _ = self.request(
+            "POST", "/run", {"prompt": "hi", "attachments": ["/inbox/1/01-a.png"]}
+        )
+        self.assertEqual((status, body["error"]), (400, "bad_attachment"))
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"rest"
+REQ = "abcdef0123456789"
+
+
+class FilesTest(unittest.TestCase):
+    # Same fixture as RunnerTest, without running its tests a second time.
+    tearDown = RunnerTest.tearDown
+    set_mode = RunnerTest.set_mode
+    calls = RunnerTest.calls
+    start = RunnerTest.start
+    request = RunnerTest.request
+
+    def setUp(self):
+        RunnerTest.setUp(self)
+        root = self.tmp.name
+        self.inbox = os.path.join(root, "inbox")
+        self.outbox = os.path.join(root, "outbox")
+        self.secret = os.path.join(root, "secret.txt")
+        os.makedirs(self.inbox)
+        os.makedirs(self.outbox)
+        with open(self.secret, "w") as handle:
+            handle.write("LOGIN-SECRET")
+        self.config.inbox_dir = self.inbox
+        self.config.outbox_dir = self.outbox
+        self.staging = os.path.join(self.work, "outbox", REQ)
+
+    def put(self, directory, name, data=b"x"):
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, name)
+        with open(path, "wb") as handle:
+            handle.write(data)
+        return path
+
+    def run_request(self, **extra):
+        body = {"prompt": "hi", "request_id": REQ}
+        body.update(extra)
+        status, payload, text = self.request("POST", "/run", body)
+        self.assertNotIn("LOGIN-SECRET", text)
+        return status, payload
+
+    # Discord -> agy
+
+    def test_adds_only_the_message_folder_to_the_workspace(self):
+        folder = os.path.join(self.inbox, "1234567890")
+        first = self.put(folder, "01-shot.png", PNG)
+        second = self.put(folder, "02-notes.txt")
+        status, _ = self.run_request(attachments=[first, second])
+        self.assertEqual(status, 200)
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(argv[4:], ["--add-dir", folder, "-p", "hi"])
+        self.assertEqual(argv.count("--add-dir"), 1)
+        self.assertIn("files_in=2", self.logs[-1])
+
+    def test_refuses_attachment_paths_that_are_not_bridge_made_inbox_files(self):
+        folder = os.path.join(self.inbox, "111")
+        good = self.put(folder, "01-a.txt")
+        other = self.put(os.path.join(self.inbox, "222"), "01-b.txt")
+        os.symlink(self.secret, os.path.join(folder, "02-link.txt"))
+        os.symlink(self.home, os.path.join(self.inbox, "333"))
+        self.put(self.home, "01-c.txt")
+        bad = [
+            [self.secret],
+            [self.home],
+            [folder],
+            [self.inbox],
+            [os.path.join(folder, "..", "..", "secret.txt")],
+            [os.path.join(folder, "missing.txt")],
+            [os.path.join(folder, "02-link.txt")],
+            [os.path.join(self.inbox, "333", "01-c.txt")],
+            [os.path.join(folder, "sub", "01-a.txt")],
+            [os.path.join(folder, "--yolo.txt")],
+            [good, other],
+            ["--add-dir=/"],
+        ]
+        for paths in bad:
+            status, payload = self.run_request(attachments=paths)
+            self.assertEqual((status, payload.get("error")), (400, "bad_attachment"), paths)
+        for body in ({"attachments": [good] * 6}, {"attachments": "x"}, {"attachments": [5]},
+                     {"request_id": "../x"}, {"request_id": "a b"}):
+            status, payload = self.run_request(**body)
+            self.assertEqual((status, payload.get("error")), (400, "bad_request"), body)
+        self.assertEqual(self.calls(), [])
+
+    # agy -> Discord
+
+    def test_collects_regular_files_from_the_request_outbox(self):
+        self.put(self.staging, "chart (1).PNG", PNG)
+        self.put(self.staging, "notes.md", "# 結果\n".encode())
+        status, payload = self.run_request()
+        self.assertEqual(status, 200)
+        result = payload["result"]
+        self.assertEqual(result["files_rejected"], [])
+        self.assertEqual(
+            result["files"],
+            [{"name": "01-chart_1.png", "size": len(PNG)}, {"name": "02-notes.md", "size": 9}],
+        )
+        dest = os.path.join(self.outbox, REQ)
+        self.assertEqual(sorted(os.listdir(dest)), ["01-chart_1.png", "02-notes.md"])
+        with open(os.path.join(dest, "01-chart_1.png"), "rb") as handle:
+            self.assertEqual(handle.read(), PNG)
+        self.assertIn("files_out=2 files_refused=0", self.logs[-1])
+
+    def test_an_empty_or_untouched_outbox_sends_nothing(self):
+        status, payload = self.run_request()
+        self.assertEqual((payload["result"]["files"], payload["result"]["files_rejected"]), ([], []))
+        self.assertTrue(os.path.isdir(self.staging))
+        self.assertEqual(os.listdir(self.outbox), [])
+
+    def test_refuses_links_other_types_wrong_content_and_subdirectories(self):
+        os.makedirs(self.staging)
+        os.symlink(self.secret, os.path.join(self.staging, "a-link.txt"))
+        os.link(self.secret, os.path.join(self.staging, "b-hard.txt"))
+        self.put(self.staging, "c-tool.exe", b"MZ")
+        self.put(self.staging, "d-fake.png", b"LOGIN-SECRET")
+        self.put(self.staging, "e-binary.txt", b"\x00\x01")
+        self.put(os.path.join(self.staging, "f-sub"), "inner.txt")
+        os.symlink(self.home, os.path.join(self.staging, "g-dirlink"))
+        os.mkfifo(os.path.join(self.staging, "h-pipe.txt"))
+        self.put(self.staging, "z-ok.txt", b"fine")
+        status, payload = self.run_request()
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            payload["result"]["files_rejected"],
+            ["symlink", "hardlink", "type_not_allowed", "content_mismatch", "content_mismatch",
+             "not_file", "symlink", "not_file"],
+        )
+        self.assertEqual(payload["result"]["files"], [{"name": "01-z-ok.txt", "size": 4}])
+        self.assertEqual(os.listdir(os.path.join(self.outbox, REQ)), ["01-z-ok.txt"])
+
+    def test_refuses_an_outbox_folder_swapped_for_a_symlink(self):
+        os.makedirs(os.path.dirname(self.staging))
+        self.put(self.home, "creds.json", b"{}")
+        os.symlink(self.home, self.staging)
+        status, payload = self.run_request()
+        self.assertEqual(status, 200)
+        self.assertEqual((payload["result"]["files"], payload["result"]["files_rejected"]), ([], []))
+        self.assertEqual(os.listdir(self.outbox), [])
+        # Same when the swap happens during the run (after the folder was made).
+        os.unlink(self.staging)
+        os.makedirs(self.staging)
+        os.rmdir(self.staging)
+        os.symlink(self.home, self.staging)
+        self.assertEqual(server.collect_outbox(self.config, REQ), ([], ["symlink"]))
+        # ...or when "outbox" itself is a link.
+        os.unlink(self.staging)
+        os.rmdir(os.path.dirname(self.staging))
+        os.symlink(self.home, os.path.dirname(self.staging))
+        self.put(os.path.join(self.home, REQ), "creds.json", b"{}")
+        self.assertEqual(server.collect_outbox(self.config, REQ), ([], ["symlink"]))
+        self.assertFalse(server.prepare_outbox(self.config, REQ))
+
+    def test_keeps_to_five_files_and_eight_megabytes(self):
+        for index in range(7):
+            self.put(self.staging, "f%d.txt" % index)
+        _, payload = self.run_request()
+        self.assertEqual(len(payload["result"]["files"]), 5)
+        self.assertEqual(payload["result"]["files_rejected"], ["too_many", "too_many"])
+
+        other = "fedcba9876543210"
+        staging = os.path.join(self.work, "outbox", other)
+        self.put(staging, "a.txt", b"a" * (5 * 1024 * 1024))
+        self.put(staging, "b.txt", b"b" * (4 * 1024 * 1024))
+        self.put(staging, "c.txt", b"c")
+        _, payload = self.run_request(request_id=other)
+        self.assertEqual([item["name"] for item in payload["result"]["files"]], ["01-a.txt", "02-c.txt"])
+        self.assertEqual(payload["result"]["files_rejected"], ["too_large"])
+
+    def test_does_not_overwrite_or_follow_what_is_already_in_the_shared_outbox(self):
+        self.put(self.staging, "a.txt", b"new")
+        dest = os.path.join(self.outbox, REQ)
+        os.makedirs(dest)
+        os.symlink(self.secret, os.path.join(dest, "01-a.txt"))
+        _, payload = self.run_request()
+        self.assertEqual((payload["result"]["files"], payload["result"]["files_rejected"]), ([], ["unavailable"]))
+        with open(self.secret) as handle:
+            self.assertEqual(handle.read(), "LOGIN-SECRET")
+
+    def test_files_are_not_collected_when_the_run_fails(self):
+        self.put(self.staging, "a.txt")
+        self.set_mode("fail")
+        status, payload = self.run_request()
+        self.assertEqual((status, payload), (502, {"ok": False, "error": "agy_exit"}))
+        self.assertEqual(os.listdir(self.outbox), [])
+
+    def test_agy_output_cannot_claim_files(self):
+        with open(self.agy) as handle:
+            source = handle.read()
+        with open(self.agy, "w") as handle:
+            handle.write(source.replace('"extra": "dropped"', '"files": [{"name": "01-x.txt", "size": 1}]'))
+        _, payload = self.run_request()
+        self.assertEqual(payload["result"]["files"], [])
+
+    def test_prunes_request_folders_older_than_seven_days(self):
+        old = time.time() - 8 * 24 * 3600
+        for root in (os.path.join(self.work, "outbox"), self.outbox):
+            self.put(os.path.join(root, "oldrequest"), "a.txt")
+            os.utime(os.path.join(root, "oldrequest"), (old, old))
+            self.put(os.path.join(root, "newrequest"), "a.txt")
+            self.put(os.path.join(root, "not a request"), "a.txt")
+            os.utime(os.path.join(root, "not a request"), (old, old))
+        self.put(self.work, "project.txt")
+        os.utime(os.path.join(self.work, "project.txt"), (old, old))
+        self.run_request()
+        self.assertEqual(sorted(os.listdir(self.outbox)), ["newrequest", "not a request"])
+        self.assertEqual(
+            sorted(os.listdir(os.path.join(self.work, "outbox"))), [REQ, "newrequest", "not a request"]
+        )
+        self.assertTrue(os.path.exists(os.path.join(self.work, "project.txt")))
+
+    def test_prune_does_not_follow_a_symlinked_folder(self):
+        old = time.time() - 8 * 24 * 3600
+        target = os.path.join(self.tmp.name, "keep")
+        self.put(target, "a.txt")
+        os.symlink(target, os.path.join(self.outbox, "linked"))
+        os.utime(target, (old, old))
+        self.assertEqual(server.prune_old(self.outbox), 0)
+        self.assertTrue(os.path.exists(os.path.join(target, "a.txt")))
+
+
+class FileHelpersTest(unittest.TestCase):
+    def test_safe_file_name_matches_the_bridge(self):
+        cases = {
+            "report (final).PNG": "01-report_final.png",
+            "../../etc/passwd.txt": "01-etc_passwd.txt",
+            "-rf.txt": "01--rf.txt",
+            ".hidden.txt": "01-hidden.txt",
+            "noext": "01-noext.bin",
+        }
+        for name, expected in cases.items():
+            self.assertEqual(server.safe_file_name(1, name), expected)
+            self.assertTrue(server.SAFE_FILE_NAME.match(expected))
+
+    def test_content_matches(self):
+        self.assertTrue(server.content_matches("a.png", PNG))
+        self.assertTrue(server.content_matches("a.jpeg", b"\xff\xd8\xff\xe0"))
+        self.assertTrue(server.content_matches("a.gif", b"GIF89a"))
+        self.assertTrue(server.content_matches("a.webp", b"RIFF0000WEBP"))
+        self.assertFalse(server.content_matches("a.webp", b"RIFF0000WAVE"))
+        self.assertTrue(server.content_matches("a.csv", "a,b\n".encode()))
+        self.assertFalse(server.content_matches("a.csv", b"\xff\xfe"))
+        self.assertFalse(server.content_matches("a.bin", b"x"))
+
+    def test_add_dir_goes_before_the_prompt(self):
+        config = server.Config({"HOME": "/h"})
+        self.assertEqual(
+            server.build_args(config, "p", "c1", "/inbox/1")[5:],
+            ["--conversation", "c1", "--add-dir", "/inbox/1", "-p", "p"],
+        )
+
 
 class BuildArgsTest(unittest.TestCase):
     def test_model_is_validated_and_placed_before_the_prompt(self):
