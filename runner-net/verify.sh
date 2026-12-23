@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Checks, against real containers, that the runner cannot reach private
-# addresses and that fetch-page is installed the way the README says.
+# addresses, that fetch-page is installed the way the README says, and that
+# the GitHub broker keeps its token to itself (GitHub is never contacted).
 #
 #   bash runner-net/verify.sh
 #
-# It builds the two runner images under separate tags (agy-runner:verify,
-# agy-runner-net:verify), starts them as a separate compose project
+# It builds the images under separate tags (agy-runner:verify,
+# agy-runner-net:verify, agy-github:verify), starts them as a separate compose project
 # (agy-verify) with its own networks and volumes, and removes all of that at
 # the end. It does not touch a running agy-bridge project, its images, or the
 # files in ~/.config/agy-bridge. No agy login is needed: agy is never run.
@@ -25,15 +26,20 @@ LISTENER=
 failures=0
 skips=0
 
+# The GitHub broker runs as whoever owns its (throwaway) token file below.
+AGY_GITHUB_UID=$(id -u)
+AGY_GITHUB_GID=$(id -g)
+export AGY_GITHUB_UID AGY_GITHUB_GID
+
 compose() {
-  docker compose -p "$PROJECT" -f compose.yml -f "$WORK/override.yml" "$@"
+  docker compose -p "$PROJECT" --profile github -f compose.yml -f "$WORK/override.yml" "$@"
 }
 
 cleanup() {
   if [ -n "$LISTENER" ]; then kill "$LISTENER" 2>/dev/null || true; fi
   docker rm -f "$TARGET" >/dev/null 2>&1 || true
   compose down -v >/dev/null 2>&1 || true
-  docker image rm agy-runner:verify agy-runner-net:verify >/dev/null 2>&1 || true
+  docker image rm agy-runner:verify agy-runner-net:verify agy-github:verify >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -70,7 +76,7 @@ expect_blocked() {
   fi
 }
 
-mkdir "$WORK/www"
+mkdir "$WORK/www" "$WORK/github"
 cp runner/settings.example.json "$WORK/runner-settings.json"
 cat > "$WORK/override.yml" <<EOF
 services:
@@ -80,6 +86,10 @@ services:
       - $WORK/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
   agy-runner-net:
     image: agy-runner-net:verify
+  agy-github:
+    image: agy-github:verify
+    volumes:
+      - $WORK/github:/config:ro
 EOF
 # The settings file must be the copy made above, not the one in the home folder.
 if ! compose config | grep 'runner-settings.json' | grep -q "$WORK/" \
@@ -87,9 +97,14 @@ if ! compose config | grep 'runner-settings.json' | grep -q "$WORK/" \
   echo "the override did not replace the settings mount; stopping" >&2
   exit 1
 fi
+# Likewise the broker's folder: the temporary one, never the real token folder.
+if ! compose config | grep -q "$WORK/github" || compose config | grep -q 'agy-bridge/github'; then
+  echo "the override did not replace the GitHub config mount; stopping" >&2
+  exit 1
+fi
 
 echo "== build and start (project $PROJECT)"
-compose build agy-runner-net agy-runner
+compose build agy-runner-net agy-runner agy-github
 compose up -d --wait agy-runner
 
 echo "== the runner's own limits"
@@ -168,6 +183,130 @@ if echo "$planted" | grep -q 'address_not_allowed' && ! echo "$planted" | grep -
   pass "ignores Python files in /work and PYTHONPATH"
 else
   fail "loaded code from /work or PYTHONPATH"
+fi
+
+echo "== GitHub broker (no GitHub is contacted: only requests the broker answers by itself)"
+gh() { compose exec -T agy-runner gh-broker "$@" 2>&1 || true; }
+# What agy could send without the client: one JSON line straight to the socket.
+RAW='import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect("/run/agy-github/broker.sock")
+s.sendall(sys.argv[1].encode() + b"\n")
+print(s.makefile().readline().strip())'
+raw() { compose exec -T agy-runner python3 -c "$RAW" "$1" 2>&1 || true; }
+
+mode=$(compose exec -T agy-runner stat -c '%U:%G %a' /usr/local/bin/gh-broker)
+if [ "$mode" = "root:root 755" ] && ! compose exec -T agy-runner test -w /usr/local/bin/gh-broker; then
+  pass "gh-broker is root-owned, not writable by the runner user"
+else
+  fail "gh-broker ownership or mode: $mode"
+fi
+out=$(gh repos)
+if [ "$out" = "gh-broker: error: github_off" ]; then
+  pass "broker not started: gh-broker answers github_off"
+else
+  fail "broker not started: expected github_off, got: $out"
+fi
+planted=$(compose exec -T -w /work -e PYTHONPATH=/work agy-runner sh -c \
+  'echo "raise SystemExit(\"PLANTED CODE RAN\")" > json.py; cp json.py socket.py; gh-broker repos 2>&1; rm -f json.py socket.py' || true)
+if echo "$planted" | grep -q 'github_off' && ! echo "$planted" | grep -q 'PLANTED'; then
+  pass "gh-broker ignores Python files in /work and PYTHONPATH"
+else
+  fail "gh-broker loaded code from /work or PYTHONPATH"
+fi
+
+compose up -d --wait agy-github
+out=$(gh repos)
+if [ "$out" = "gh-broker: error: github_off" ]; then
+  pass "broker started without a token file: github_off"
+else
+  fail "broker without a token: expected github_off, got: $out"
+fi
+
+# A throwaway value in the token's shape, put together here; it is never sent anywhere.
+printf '{"repos": ["example-owner/example-repo"], "branch_prefix": "agy/"}\n' > "$WORK/github/config.json"
+( umask 077; printf 'github_%s_%s\n' pat VERIFYONLY0123456789abcdefghij > "$WORK/github/token" )
+out=$(gh repos)
+if echo "$out" | grep -qx 'repository: example-owner/example-repo' && echo "$out" | grep -q '^branch prefix: agy/'; then
+  pass "with a token file, the runner reaches the broker through the read-only socket folder"
+else
+  fail "gh-broker repos through the socket: $out"
+fi
+chmod 644 "$WORK/github/token"
+out=$(gh repos)
+chmod 600 "$WORK/github/token"
+if [ "$out" = "gh-broker: error: token_permissions" ]; then
+  pass "a token file readable by others is refused"
+else
+  fail "token file mode 644: $out"
+fi
+
+if compose exec -T agy-runner sh -c \
+  'test ! -e /config && [ "$(ls -A /run/agy-github)" = "broker.sock" ] && ! touch /run/agy-github/x 2>/dev/null'; then
+  pass "the runner sees the socket and nothing else of the broker, and cannot write there"
+else
+  fail "the runner sees more of the broker than its socket"
+fi
+# "[Y]" keeps the search from finding its own command line in /proc.
+leak=$(compose exec -T agy-runner sh -c \
+  'grep -rsl "VERIFYONL[Y]0123456789" /run /work /home /tmp /inbox /outbox /proc/[0-9]*/environ /proc/[0-9]*/cmdline 2>/dev/null' || true)
+if [ -z "$leak" ] && compose exec -T agy-github grep -q VERIFYONLY0123456789 /config/token; then
+  pass "the token is in the broker only: not in the runner's files, environment or process list"
+else
+  fail "token visible from the runner: $leak"
+fi
+
+refused=0
+for request in \
+  '{"op": "pr_merge", "repo": "example-owner/example-repo", "number": 1}' \
+  '{"op": "api", "path": "/user/repos"}' \
+  '{"op": "fetch", "repo": "other-owner/other-repo"}' \
+  '{"op": "fetch", "repo": "example-owner/example-repo", "have": ["--upload-pack=id"]}' \
+  '{"op": "pr_create", "repo": "example-owner/example-repo", "head": "main", "title": "t", "body": "b"}' \
+  '{"op": "pr_review", "repo": "example-owner/example-repo", "number": 1, "body": "b", "event": "APPROVE"}'; do
+  out=$(raw "$request")
+  if echo "$out" | grep -Eq '"error": "(unknown_operation|repo_not_allowed|bad_request|branch_not_allowed)"' \
+    && ! echo "$out" | grep -q VERIFYONLY; then
+    refused=$((refused + 1))
+  else
+    echo "      not refused as expected: $request -> $out"
+  fi
+done
+if [ "$refused" -eq 6 ]; then pass "raw requests outside the fixed list are refused"; else fail "raw requests: $refused of 6 refused"; fi
+
+caps=$(compose exec -T agy-github sh -c 'grep CapEff /proc/self/status' | awk '{print $2}')
+nets=$(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}' "$(compose ps -q agy-github)")
+if [ "$caps" = "0000000000000000" ] && [ "$nets" = "${PROJECT}_github-egress " ]; then
+  pass "broker has no capabilities and no network in common with the runner or the bridge"
+else
+  fail "broker capabilities ($caps) or networks ($nets)"
+fi
+if compose logs agy-github 2>&1 | grep -q VERIFYONLY; then
+  fail "the token appears in the broker's log"
+else
+  pass "the broker's log does not contain the token"
+fi
+
+rm -f "$WORK/github/token"
+out=$(gh repos)
+if [ "$out" = "gh-broker: error: github_off" ]; then
+  pass "removing the token file turns GitHub off without a restart"
+else
+  fail "after removing the token: $out"
+fi
+if from_runner 127.0.0.1 8765; then
+  pass "the runner is unaffected by the broker being off"
+else
+  fail "the runner stopped answering"
+fi
+
+if docker run --rm -v "$PWD:/src:ro" -w /tmp -e PYTHONDONTWRITEBYTECODE=1 -e HOME=/tmp --entrypoint python3 \
+  agy-github:verify -m unittest discover -s /src/github-broker >"$WORK/broker-unittest.log" 2>&1; then
+  pass "broker tests with the broker image's git and Python: $(tail -n 3 "$WORK/broker-unittest.log" | grep '^Ran' || true)"
+else
+  tail -n 60 "$WORK/broker-unittest.log"
+  fail "broker tests"
 fi
 
 echo "== unit tests with the image's Python"
