@@ -10,7 +10,6 @@ import {
   isDirectRun,
   type DoctorReport,
 } from '../src/cli.js'
-import { buildUnsafeBotModeWarning } from '../src/safety.js'
 import { acquireProcessLock } from '../src/state.js'
 
 describe('buildConfigSnippet', () => {
@@ -38,8 +37,9 @@ describe('buildInviteUrl', () => {
     expect(url.origin).toBe('https://discord.com')
     expect(url.pathname).toBe('/oauth2/authorize')
     expect(url.searchParams.get('client_id')).toBe('123456789012345678')
-    expect(url.searchParams.get('scope')).toContain('bot')
-    expect(url.searchParams.get('scope')).toContain('applications.commands')
+    expect(url.searchParams.get('scope')).toBe('bot')
+    // View Channel + Send Messages + Read Message History, nothing else.
+    expect(url.searchParams.get('permissions')).toBe(String(1024 + 2048 + 65536))
   })
 })
 
@@ -78,23 +78,6 @@ describe('formatDoctorReport', () => {
     expect(parsed.ok).toBe(false)
     expect(parsed.checks.node.ok).toBe(true)
     expect(parsed.checks.discordToken.value).toBe('missing')
-  })
-})
-
-describe('buildUnsafeBotModeWarning', () => {
-  it('warns for unattended full-access bot mode (no sandbox)', () => {
-    const warning = buildUnsafeBotModeWarning({ sandbox: false })
-
-    expect(warning).toContain('WARNING')
-    expect(warning).toContain('--dangerously-skip-permissions')
-  })
-
-  it('does not warn when sandboxed or explicitly suppressed', () => {
-    expect(buildUnsafeBotModeWarning({ sandbox: true })).toBeUndefined()
-
-    expect(
-      buildUnsafeBotModeWarning({ sandbox: false }, { AGY_DISCORD_ASSUME_YES: 'true' }),
-    ).toBeUndefined()
   })
 })
 

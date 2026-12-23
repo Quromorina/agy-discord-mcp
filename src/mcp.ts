@@ -8,10 +8,10 @@ import {
 import { attachmentRootCandidates, DiscordBridge } from './discord.js'
 import { generatedImagesDir, listGeneratedImages } from './images.js'
 import { installShutdownHandlers } from './shutdown.js'
+import { assertNoLegacyEnvFile, loadBotToken } from './secret.js'
 import {
   getStatePaths,
   listPendingMessages,
-  loadStateEnv,
   markMessageHandled,
   readQueue,
 } from './state.js'
@@ -22,14 +22,8 @@ const VERSION = (createRequire(import.meta.url)('../package.json') as { version:
 
 export async function runMcpServer(): Promise<void> {
   const paths = getStatePaths()
-  loadStateEnv(paths)
-
-  const token = process.env.DISCORD_BOT_TOKEN
-  if (!token) {
-    throw new Error(
-      `DISCORD_BOT_TOKEN is required. Set it in ${paths.envFile} or the process environment.`,
-    )
-  }
+  assertNoLegacyEnvFile(paths)
+  const token = loadBotToken()
 
   const attachmentRoots = attachmentRootCandidates(paths.inboxDir)
   const bridge = new DiscordBridge(token, paths, { yieldInboundToRelay: true })

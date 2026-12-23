@@ -136,6 +136,9 @@ export class DiscordBridge extends EventEmitter {
         params.replyTo != null && replyMode !== 'off' && (replyMode === 'all' || i === 0)
       const sent = await channel.send({
         content: chunks[i],
+        // The text comes from agy: it must not be able to ping users, roles
+        // or @everyone. Only the author of the message being answered is pinged.
+        allowedMentions: { parse: [], repliedUser: true },
         ...(i === 0 && files.length > 0 ? { files } : {}),
         ...(shouldReply
           ? { reply: { messageReference: params.replyTo, failIfNotExists: false } }
@@ -587,9 +590,10 @@ export function evaluateDmPolicy(
   return 'pairing'
 }
 
-// Pure inbound guild-channel access decision. 'pass' means the channel allowlist
-// and any per-channel user allowlist were satisfied; the caller still applies the
-// mention requirement separately. 'drop' rejects before any mention check runs.
+// Pure inbound guild-channel access decision. 'pass' means the channel is
+// allowlisted and the sender is in its user allowlist; the caller still applies
+// the mention requirement separately. A channel with an empty allowUsers list
+// admits nobody (fail closed), so a hand-edit cannot open it to everyone.
 export function channelGateDecision(
   access: Pick<Access, 'channels'>,
   channelId: string,
@@ -597,7 +601,7 @@ export function channelGateDecision(
 ): 'drop' | 'pass' {
   const policy = access.channels[channelId]
   if (!policy) return 'drop'
-  if (policy.allowUsers.length > 0 && !policy.allowUsers.includes(senderId)) return 'drop'
+  if (!policy.allowUsers.includes(senderId)) return 'drop'
   return 'pass'
 }
 

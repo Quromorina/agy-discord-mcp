@@ -1,0 +1,13 @@
+{
+  "dmPolicy": "disabled",
+  "allowUsers": [],
+  "channels": {
+    "REPLACE_WITH_TEST_CHANNEL_ID": {
+      "requireMention": true,
+      "allowUsers": [
+        "<YOUR_DISCORD_USER_ID>"
+      ]
+    }
+  },
+  "pending": {}
+}
