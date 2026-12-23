@@ -2,12 +2,37 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { RelayController, type RelayBridge, type RelayRunner } from '../src/relay.js'
+import type {
+  LoadedOutbound,
+  OutboundListing,
+  ReceivedAttachments,
+  RejectKind,
+} from '../src/attachments.js'
+import {
+  RelayController,
+  type RelayBridge,
+  type RelayFiles,
+  type RelayRunner,
+} from '../src/relay.js'
 import { RunnerError, type RunOptions } from '../src/runner-client.js'
 import { appendQueuedMessage, getStatePaths, readQueue } from '../src/state.js'
 import type { QueuedMessage, StatePaths } from '../src/types.js'
 
-type Reply = { text: string; deniedCount?: number; status?: string }
+type Reply = {
+  text: string
+  deniedCount?: number
+  status?: string
+  requestId?: string
+  files?: OutboundListing[]
+  filesRejected?: RejectKind[]
+}
+type Sent = {
+  chatId: string
+  text: string
+  replyTo?: string
+  files?: string[]
+  attachments?: { name: string; data: Buffer }[]
+}
 type Deferred = {
   resolve: (value: Reply) => void
   reject: (err: Error) => void
@@ -38,12 +63,12 @@ class FakeRunner implements RelayRunner {
 }
 
 class FakeBridge implements RelayBridge {
-  sent: { chatId: string; text: string; replyTo?: string; files?: string[] }[] = []
+  sent: Sent[] = []
   reactions: string[] = []
   unreactions: string[] = []
   failSendOnce = false
 
-  async sendMessage(params: { chatId: string; text: string; replyTo?: string; files?: string[] }) {
+  async sendMessage(params: Sent) {
     if (this.failSendOnce) {
       this.failSendOnce = false
       throw new Error('SEND-ERROR-DETAIL')
@@ -129,6 +154,155 @@ describe('RelayController', () => {
     expect(bridge.sent).toEqual([{ chatId: 'chan', text: 'done', replyTo: 'm1' }])
     expect(status('m1')).toBe('handled')
     expect(logs).toEqual(['run finished message=m1 status=completed denied=0'])
+  })
+
+  describe('with a file exchange', () => {
+    const shot = { id: 'a1', name: 'shot.png', contentType: 'image/png', size: 3, url: 'https://cdn.discordapp.com/x' }
+    let received: ReceivedAttachments
+    let loaded: LoadedOutbound
+    let loadCalls: { requestId: string; listed: OutboundListing[] }[]
+    let receiveCalls: string[]
+
+    beforeEach(() => {
+      received = { files: [], rejected: [] }
+      loaded = { files: [], rejected: [] }
+      loadCalls = []
+      receiveCalls = []
+      const files: RelayFiles = {
+        async receive(msg) {
+          receiveCalls.push(msg.messageId)
+          return received
+        },
+        async loadOutbound(requestId, listed) {
+          loadCalls.push({ requestId, listed })
+          return loaded
+        },
+      }
+      relay = new RelayController(
+        bridge,
+        runner,
+        paths,
+        { resumeByChannel: true },
+        { now: () => clock, log: line => logs.push(line), files },
+      )
+    })
+
+    it('hands downloaded attachments to the runner', async () => {
+      const file = { path: '/inbox/m1/01-shot.png', name: '01-shot.png', kind: 'image' as const, size: 3 }
+      received = { files: [file], rejected: [] }
+      await deliver(message('m1', 'look', { attachments: [shot] }))
+      expect(runner.calls[0].options?.attachments).toEqual([file])
+      runner.pending[0].resolve({ text: 'seen', status: 'completed' })
+      await relay.whenIdle('chan')
+      expect(bridge.sent).toEqual([{ chatId: 'chan', text: 'seen', replyTo: 'm1' }])
+      expect(logs).toEqual([
+        'run finished message=m1 status=completed denied=0 files_in=1 files_out=0 files_refused=0',
+      ])
+    })
+
+    it('tells the user which kinds were refused, then runs with the rest', async () => {
+      received = { files: [], rejected: ['too_large', 'type_not_allowed', 'too_large'] }
+      await deliver(message('m1', 'look', { attachments: [shot, shot, shot] }))
+      expect(bridge.sent).toEqual([
+        {
+          chatId: 'chan',
+          text: '添付 3 件を受け取れませんでした。（種類: too_large, type_not_allowed）',
+          replyTo: 'm1',
+        },
+      ])
+      expect(runner.calls[0].options?.attachments).toEqual([])
+      expect(logs).toEqual(['attachments refused message=m1 kinds=too_large,type_not_allowed'])
+      runner.pending[0].resolve({ text: 'ok' })
+      await relay.whenIdle('chan')
+      expect(bridge.sent[1].text).toBe('ok')
+    })
+
+    it('does not download anything for messages without attachments or control commands', async () => {
+      await deliver(message('m1'))
+      await deliver(message('c1', '!status', { attachments: [shot] }))
+      runner.pending[0].resolve({ text: 'ok' })
+      await relay.whenIdle('chan')
+      expect(receiveCalls).toEqual([])
+    })
+
+    it('attaches the files the runner collected, as bytes', async () => {
+      const data = Buffer.from('png-bytes')
+      loaded = { files: [{ name: '01-chart.png', data }], rejected: [] }
+      await deliver(message('m1'))
+      runner.pending[0].resolve({
+        text: 'chart attached',
+        requestId: 'req1',
+        files: [{ name: '01-chart.png', size: 9 }],
+      })
+      await relay.whenIdle('chan')
+      expect(loadCalls).toEqual([{ requestId: 'req1', listed: [{ name: '01-chart.png', size: 9 }] }])
+      expect(bridge.sent).toEqual([
+        {
+          chatId: 'chan',
+          text: 'chart attached',
+          replyTo: 'm1',
+          attachments: [{ name: '01-chart.png', data }],
+        },
+      ])
+    })
+
+    it('reports refused outgoing files by kind, from the runner and from its own check', async () => {
+      loaded = { files: [], rejected: ['hardlink'] }
+      await deliver(message('m1'))
+      runner.pending[0].resolve({
+        text: '',
+        requestId: 'req1',
+        files: [{ name: '01-a.txt', size: 1 }],
+        filesRejected: ['symlink', 'too_many'],
+      })
+      await relay.whenIdle('chan')
+      expect(bridge.sent).toEqual([
+        {
+          chatId: 'chan',
+          text: '（添付できなかったファイルが 3 件あります。種類: symlink, too_many, hardlink）',
+          replyTo: 'm1',
+        },
+      ])
+    })
+
+    it('falls back to text only when Discord refuses the files', async () => {
+      loaded = { files: [{ name: '01-a.txt', data: Buffer.from('x') }], rejected: [] }
+      await deliver(message('m1'))
+      bridge.failSendOnce = true
+      runner.pending[0].resolve({ text: 'result', requestId: 'req1', files: [{ name: '01-a.txt', size: 1 }] })
+      await relay.whenIdle('chan')
+      expect(bridge.sent).toEqual([
+        {
+          chatId: 'chan',
+          text: 'result\n\n（添付できなかったファイルが 1 件あります。種類: send_failed）',
+          replyTo: 'm1',
+        },
+      ])
+      expect(logs.join('\n')).not.toContain('SEND-ERROR-DETAIL')
+      expect(status('m1')).toBe('handled')
+    })
+
+    it('sends a placeholder text when the reply is files only', async () => {
+      loaded = { files: [{ name: '01-a.txt', data: Buffer.from('x') }], rejected: [] }
+      await deliver(message('m1'))
+      runner.pending[0].resolve({ text: '', requestId: 'req1', files: [{ name: '01-a.txt', size: 1 }] })
+      await relay.whenIdle('chan')
+      expect(bridge.sent[0].text).toBe('（ファイルを添付しました）')
+      expect(bridge.sent[0].attachments).toHaveLength(1)
+    })
+  })
+
+  it('without a file exchange, attachments are reported as unavailable and files are never sent', async () => {
+    const shot = { id: 'a1', name: 'shot.png', size: 3 }
+    await deliver(message('m1', 'look', { attachments: [shot] }))
+    expect(bridge.sent[0].text).toBe('添付 1 件を受け取れませんでした。（種類: unavailable）')
+    runner.pending[0].resolve({ text: 'ok', requestId: 'req1', files: [{ name: '01-a.txt', size: 1 }] })
+    await relay.whenIdle('chan')
+    expect(bridge.sent[1]).toEqual({
+      chatId: 'chan',
+      text: 'ok\n\n（添付できなかったファイルが 1 件あります。種類: unavailable）',
+      replyTo: 'm1',
+    })
   })
 
   it('adds a fixed notice, with a count only, when agy reports denied actions', async () => {

@@ -111,6 +111,9 @@ export class DiscordBridge extends EventEmitter {
     text: string
     replyTo?: string
     files?: string[]
+    // Already-read file contents (the relay's checked outbox files). Sent as
+    // bytes, so nothing is re-read from a path after it was checked.
+    attachments?: { name: string; data: Buffer }[]
   }): Promise<string[]> {
     const { channel, access } = await this.fetchAllowedChannelWithAccess(params.chatId)
     if (!('send' in channel)) throw new Error('channel is not sendable')
@@ -118,8 +121,14 @@ export class DiscordBridge extends EventEmitter {
     const limit = Math.max(1, Math.min(access.textChunkLimit ?? 2000, 2000))
     const chunks = splitDiscordText(params.text, limit, access.chunkMode ?? 'newline')
     const files = params.files ?? []
+    const attachments = (params.attachments ?? []).map(file => ({
+      attachment: file.data,
+      name: file.name,
+    }))
 
-    if (files.length > 10) throw new Error('Discord allows at most 10 files per message')
+    if (files.length + attachments.length > 10) {
+      throw new Error('Discord allows at most 10 files per message')
+    }
     for (const file of files) {
       this.assertSendable(file)
       const stat = statSync(file)
@@ -139,7 +148,9 @@ export class DiscordBridge extends EventEmitter {
         // The text comes from agy: it must not be able to ping users, roles
         // or @everyone. Only the author of the message being answered is pinged.
         allowedMentions: { parse: [], repliedUser: true },
-        ...(i === 0 && files.length > 0 ? { files } : {}),
+        ...(i === 0 && files.length + attachments.length > 0
+          ? { files: [...files, ...attachments] }
+          : {}),
         ...(shouldReply
           ? { reply: { messageReference: params.replyTo, failIfNotExists: false } }
           : {}),

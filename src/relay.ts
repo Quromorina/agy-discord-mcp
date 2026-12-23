@@ -1,4 +1,14 @@
 import {
+  FileExchange,
+  fileExchangeOptionsFromEnv,
+  rejectedInboundNotice,
+  rejectedOutboundNotice,
+  type LoadedOutbound,
+  type OutboundListing,
+  type ReceivedAttachments,
+  type RejectKind,
+} from './attachments.js'
+import {
   controlHelpText,
   formatDuration,
   parseControlCommand,
@@ -30,6 +40,8 @@ const RUNNER_NAME = 'agy'
 const QUEUED_REACTION = '⏳'
 const TYPING_INTERVAL_MS = 9000
 const SHUTDOWN_GRACE_MS = 2500
+const INBOX_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000
+const FILES_ONLY_TEXT = '（ファイルを添付しました）'
 
 // Abort reasons. A shutdown leaves the message pending; the next start retires
 // it without running it. A user !stop marks it handled right away.
@@ -45,9 +57,22 @@ export type RelayRunner = {
   runForMessage(
     message: QueuedMessage,
     options?: RunOptions,
-  ): Promise<{ text: string; deniedCount?: number; status?: string }>
+  ): Promise<{
+    text: string
+    deniedCount?: number
+    status?: string
+    requestId?: string
+    files?: OutboundListing[]
+    filesRejected?: RejectKind[]
+  }>
   forgetThread(chatId: string): Promise<void>
   currentThread(chatId: string): string | undefined
+}
+
+// The bridge's side of the file exchange. Absent: the relay is text only.
+export type RelayFiles = {
+  receive(message: QueuedMessage, signal?: AbortSignal): Promise<ReceivedAttachments>
+  loadOutbound(requestId: string, listed: OutboundListing[]): Promise<LoadedOutbound>
 }
 
 export type RelayOptions = {
@@ -105,14 +130,16 @@ export class RelayController {
   private stopping = false
   private readonly now: () => number
   private readonly log: (line: string) => void
+  private readonly files: RelayFiles | undefined
 
   constructor(
     private readonly bridge: RelayBridge,
     private readonly runner: RelayRunner,
     private readonly paths: StatePaths,
     private readonly options: RelayOptions,
-    hooks: { now?: () => number; log?: (line: string) => void } = {},
+    hooks: { now?: () => number; log?: (line: string) => void; files?: RelayFiles } = {},
   ) {
+    this.files = hooks.files
     this.now = hooks.now ?? Date.now
     this.log = hooks.log ?? (line => process.stderr.write(`${LABEL}: ${line}\n`))
   }
@@ -230,17 +257,45 @@ export class RelayController {
 
     try {
       void this.bridge.sendTyping(message.chatId).catch(() => {})
-      const result = await this.runner.runForMessage(message, { signal: controller.signal })
-      const denied = result.deniedCount ?? 0
-      this.log(
-        `run finished message=${message.messageId} status=${result.status ?? 'unknown'} denied=${denied}`,
-      )
-      const notice = denied > 0 ? deniedNotice(denied) : ''
-      await this.bridge.sendMessage({
-        chatId: message.chatId,
-        text: [result.text, notice].filter(Boolean).join('\n\n'),
-        replyTo: message.messageId,
+      const received = await this.receiveAttachments(message, controller.signal)
+      const result = await this.runner.runForMessage(message, {
+        signal: controller.signal,
+        attachments: received.files,
       })
+      const denied = result.deniedCount ?? 0
+      const outbound = await this.loadOutbound(result)
+      const fileCounts = [received.files.length, outbound.files.length, outbound.rejected.length]
+      this.log(
+        `run finished message=${message.messageId} status=${result.status ?? 'unknown'} denied=${denied}` +
+          (fileCounts.some(count => count > 0)
+            ? ` files_in=${fileCounts[0]} files_out=${fileCounts[1]} files_refused=${fileCounts[2]}`
+            : ''),
+      )
+      const notices = [
+        denied > 0 ? deniedNotice(denied) : '',
+        outbound.rejected.length > 0 ? rejectedOutboundNotice(outbound.rejected) : '',
+      ]
+      const text = [result.text, ...notices].filter(Boolean).join('\n\n')
+      try {
+        await this.bridge.sendMessage({
+          chatId: message.chatId,
+          text: text || FILES_ONLY_TEXT,
+          replyTo: message.messageId,
+          ...(outbound.files.length > 0 ? { attachments: outbound.files } : {}),
+        })
+      } catch (err) {
+        if (outbound.files.length === 0) throw err
+        // Most likely the bot lacks Attach Files. The text still goes out.
+        this.log(`could not attach files message=${message.messageId}; sending text only`)
+        const failed = outbound.files.map((): RejectKind => 'send_failed')
+        await this.bridge.sendMessage({
+          chatId: message.chatId,
+          text: [result.text, notices[0], rejectedOutboundNotice([...outbound.rejected, ...failed])]
+            .filter(Boolean)
+            .join('\n\n'),
+          replyTo: message.messageId,
+        })
+      }
       await markMessageHandled(message.id, this.paths)
     } catch (err) {
       const reason = controller.signal.aborted ? controller.signal.reason : undefined
@@ -274,6 +329,51 @@ export class RelayController {
           this.log(`failed to reset conversation: ${errorLabel(err)}`)
         })
       }
+    }
+  }
+
+  // Download what the message carries. Files that cannot be taken are named
+  // to the user by kind only, and the run goes ahead with the rest.
+  private async receiveAttachments(
+    message: QueuedMessage,
+    signal: AbortSignal,
+  ): Promise<ReceivedAttachments> {
+    if (message.attachments.length === 0) return { files: [], rejected: [] }
+    const received: ReceivedAttachments = this.files
+      ? await this.files.receive(message, signal)
+      : { files: [], rejected: message.attachments.map(() => 'unavailable') }
+    if (received.rejected.length > 0) {
+      this.log(
+        `attachments refused message=${message.messageId} kinds=${[...new Set(received.rejected)].join(',')}`,
+      )
+      await this.bridge
+        .sendMessage({
+          chatId: message.chatId,
+          text: rejectedInboundNotice(received.rejected),
+          replyTo: message.messageId,
+        })
+        .catch(() => {
+          this.log(`could not report refused attachments message=${message.messageId}`)
+        })
+    }
+    return received
+  }
+
+  private async loadOutbound(result: {
+    requestId?: string
+    files?: OutboundListing[]
+    filesRejected?: RejectKind[]
+  }): Promise<LoadedOutbound> {
+    const refused = result.filesRejected ?? []
+    const listed = result.files ?? []
+    if (!this.files || !result.requestId || listed.length === 0) {
+      return { files: [], rejected: [...refused, ...listed.map((): RejectKind => 'unavailable')] }
+    }
+    try {
+      const loaded = await this.files.loadOutbound(result.requestId, listed)
+      return { files: loaded.files, rejected: [...refused, ...loaded.rejected] }
+    } catch {
+      return { files: [], rejected: [...refused, ...listed.map((): RejectKind => 'missing')] }
     }
   }
 
@@ -381,13 +481,29 @@ export async function runRelay(): Promise<void> {
 
   const lock = acquireProcessLock(paths.botPidFile, LABEL)
   const bridge = new DiscordBridge(token, paths)
-  const runnerOptions = runnerOptionsFromEnv()
+  const files = new FileExchange(fileExchangeOptionsFromEnv())
+  const runnerOptions = { ...runnerOptionsFromEnv(), outbound: files.outboundEnabled }
   const runner = new HttpAgyRunner(runnerOptions, paths)
-  const relay = new RelayController(bridge, runner, paths, {
-    resumeByChannel: runnerOptions.resumeByChannel,
-  })
+  const relay = new RelayController(
+    bridge,
+    runner,
+    paths,
+    { resumeByChannel: runnerOptions.resumeByChannel },
+    { files },
+  )
 
   await relay.discardPending()
+  // Downloaded attachments are kept for 7 days, then removed.
+  const prune = (): void => {
+    void files
+      .pruneInbox()
+      .then(removed => {
+        if (removed > 0) process.stderr.write(`${LABEL}: removed ${removed} old inbox folder(s)\n`)
+      })
+      .catch(() => {})
+  }
+  prune()
+  setInterval(prune, INBOX_PRUNE_INTERVAL_MS).unref()
   bridge.on('message', message => relay.handle(message as QueuedMessage))
 
   installShutdownHandlers({

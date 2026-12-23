@@ -95,6 +95,8 @@ describe('HttpAgyRunner', () => {
       conversationId: 'conv-1',
       status: 'completed',
       deniedCount: 0,
+      files: [],
+      filesRejected: [],
     })
     expect(requests).toHaveLength(1)
     expect(requests[0].method).toBe('POST')
@@ -103,6 +105,59 @@ describe('HttpAgyRunner', () => {
     expect(Object.keys(requests[0].body)).toEqual(['prompt'])
     expect(requests[0].body.prompt).toContain('USER-TEXT')
     expect(loadThreads(paths)).toEqual({ chan: 'conv-1' })
+  })
+
+  it('passes attachment paths and a request id, and names both in the prompt', async () => {
+    handler = ok({
+      status: 'completed',
+      response: 'here',
+      files: [
+        { name: '01-chart.png', size: 12 },
+        { name: '../../state/threads.json', size: 1 },
+        { name: 'no extension', size: 1 },
+        'junk',
+      ],
+      files_rejected: ['symlink', 'SECRET-DETAIL /home/agy', 'too_many'],
+    })
+    const attachments = [
+      { path: '/inbox/222/01-a.png', name: '01-a.png', kind: 'image' as const, size: 3 },
+      { path: '/inbox/222/02-b.txt', name: '02-b.txt', kind: 'text' as const, size: 4 },
+    ]
+    const result = await new HttpAgyRunner(
+      { runnerUrl: url, timeoutMs: 60_000, resumeByChannel: false, outbound: true },
+      paths,
+    ).runForMessage(message(), { attachments })
+
+    const body = requests[0].body
+    expect(Object.keys(body).sort()).toEqual(['attachments', 'prompt', 'request_id'])
+    expect(body.attachments).toEqual(['/inbox/222/01-a.png', '/inbox/222/02-b.txt'])
+    expect(body.request_id).toMatch(/^[0-9a-f]{16}$/)
+    expect(body.prompt).toContain('/inbox/222/01-a.png\n/inbox/222/02-b.txt')
+    expect(body.prompt).toContain(`"outbox/${body.request_id}"`)
+
+    expect(result.requestId).toBe(body.request_id)
+    // Only well-formed names and known kinds survive.
+    expect(result.files).toEqual([{ name: '01-chart.png', size: 12 }])
+    expect(result.filesRejected).toEqual(['symlink', 'too_many'])
+  })
+
+  it('ignores files in the response when sending files back is off', async () => {
+    handler = ok({ status: 'completed', response: 'hi', files: [{ name: '01-a.png', size: 1 }] })
+    const result = await runner().runForMessage(message())
+    expect(result.requestId).toBeUndefined()
+    expect(result.files).toEqual([])
+    expect(requests[0].body.request_id).toBeUndefined()
+  })
+
+  it('accepts a reply that is files only, and maps bad_attachment', async () => {
+    handler = ok({ status: 'completed', response: '', files: [{ name: '01-a.png', size: 1 }] })
+    const withFiles = new HttpAgyRunner(
+      { runnerUrl: url, timeoutMs: 60_000, resumeByChannel: false, outbound: true },
+      paths,
+    )
+    expect((await withFiles.runForMessage(message())).files).toHaveLength(1)
+    handler = fail(400, { ok: false, error: 'bad_attachment' })
+    expect(await kindOf(withFiles.runForMessage(message()))).toBe('bad_attachment')
   })
 
   it('resumes the saved conversation of the same channel only', async () => {
