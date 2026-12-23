@@ -241,6 +241,33 @@ if grep -q 'op=repos result=ok' "$WORK/github-state/audit.log" 2>/dev/null; then
 else
   fail "no audit line for the request above"
 fi
+# status / diff / commit with the runner image's own git, in a copy whose
+# .git/config and .gitattributes name a script. Nothing of it may run.
+out=$(compose exec -T -w /work agy-runner sh -c '
+  copy=/work/repos/example-owner/example-repo
+  rm -rf "$copy" /work/RAN && mkdir -p "$copy" && git init -q "$copy" && cd "$copy" || exit 1
+  git checkout -q -b agy/verify && echo one > a.txt && git add a.txt && git commit -q -m first || exit 1
+  printf "#!/bin/sh\ntouch /work/RAN\ncat\n" > /work/run.sh && chmod 755 /work/run.sh
+  for key in core.fsmonitor filter.evil.clean filter.evil.smudge diff.external diff.evil.textconv gpg.program; do
+    git config "$key" /work/run.sh
+  done
+  git config commit.gpgSign true && git config user.name planted
+  echo "* filter=evil diff=evil" > .gitattributes && echo two > a.txt && echo "a message" > /work/message.txt
+  rm -f /work/RAN && cd /work || exit 1
+  gh-broker status example-owner/example-repo && gh-broker diff example-owner/example-repo \
+    && gh-broker commit example-owner/example-repo message.txt a.txt
+  test -e /work/RAN || echo NOTHING-RAN
+  git --git-dir "$copy/.git" -c core.fsmonitor=false log -1 --format="by %an <%ae>: %s"
+  rm -rf "$copy" /work/run.sh /work/message.txt /work/RAN
+' 2>&1 || true)
+if echo "$out" | grep -q '^ M a.txt' && echo "$out" | grep -q '^+two' \
+  && echo "$out" | grep -q '^committed 1 path(s) on agy/verify' && echo "$out" | grep -qx 'NOTHING-RAN' \
+  && echo "$out" | grep -qx 'by agy <agy@noreply.invalid>: a message'; then
+  pass "gh-broker status, diff and commit work in the runner and run nothing the copy's .git/config names"
+else
+  fail "local gh-broker commands in the runner: $out"
+fi
+
 chmod 644 "$WORK/github/token"
 out=$(gh repos)
 chmod 600 "$WORK/github/token"

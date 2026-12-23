@@ -56,6 +56,14 @@ class Arguments(unittest.TestCase):
             ["push", "--force", REPO, "agy/x"], ["fetch", REPO, "--all"], ["pr-list", REPO, "--state=all"],
             ["pr-create", REPO, "agy/x", "-title", self.body()], ["pr-create", REPO, "agy/x", "t", "--body"],
             ["pr-comment", REPO, "1", "-"], ["clone", ""],
+            # The local commands take a repository and paths, nothing else.
+            ["status"], ["status", REPO, "extra"], ["status", REPO, "--short"], ["status", "--porcelain"],
+            ["diff"], ["diff", REPO, "--output=/work/x"], ["diff", REPO, "--no-index"], ["diff", REPO, "a", "-R"],
+            ["diff", REPO] + ["f"] * (gh_broker.MAX_PATHS + 1),
+            ["commit"], ["commit", REPO], ["commit", REPO, self.body()], ["commit", REPO, self.body(), "-a"],
+            ["commit", REPO, self.body(), "--all"], ["commit", REPO, "--amend", "a"],
+            ["commit", REPO, "-m", "a"], ["commit", REPO, self.body(), "a", ""],
+            ["add", REPO, "a"], ["log", REPO], ["checkout", REPO, "a"], ["reset", REPO], ["config", REPO, "a"],
         ]
         for argv in cases:
             status, text = self.run_main(*argv)

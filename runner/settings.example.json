@@ -6,12 +6,7 @@
       "command(cat)",
       "command(mkdir)",
       "command(fetch-page)",
-      "command(gh-broker)",
-      "command(git status)",
-      "command(git diff)",
-      "command(git log)",
-      "command(git add)",
-      "command(git commit)"
+      "command(gh-broker)"
     ],
     "deny": [
       "command(git push)",

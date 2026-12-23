@@ -36,7 +36,7 @@ describe('access.example.json', () => {
 describe('runner/settings.example.json', () => {
   const settings = JSON.parse(read('runner', 'settings.example.json'))
 
-  it('allows only the listed commands, with git limited to five subcommands', () => {
+  it('allows only the listed commands, and git only through gh-broker', () => {
     expect(settings.permissions.allow).toEqual([
       'command(python3)',
       'command(ls)',
@@ -44,12 +44,8 @@ describe('runner/settings.example.json', () => {
       'command(mkdir)',
       'command(fetch-page)',
       'command(gh-broker)',
-      'command(git status)',
-      'command(git diff)',
-      'command(git log)',
-      'command(git add)',
-      'command(git commit)',
     ])
+    expect(settings.permissions.allow.filter((entry: string) => /\bgit\b/.test(entry))).toEqual([])
   })
 
   it('does not allow push, bare git, or wildcards, and registers no MCP server', () => {
