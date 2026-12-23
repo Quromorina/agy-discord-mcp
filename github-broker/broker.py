@@ -74,6 +74,7 @@ REPO_NAME = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?/[A-Za-z0
 BRANCH_PREFIX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,30}/\Z")
 REF_CHARS = re.compile(r"^[A-Za-z0-9._/-]{1,120}\Z")
 SHA = re.compile(r"^[0-9a-f]{40}\Z")
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git knows it without storing it
 # Fine-grained tokens only: a classic token cannot be limited to chosen repositories.
 TOKEN = re.compile(r"^github_pat_[A-Za-z0-9_]{20,255}\Z")
 
@@ -99,6 +100,10 @@ RATE_CLASSES = {
     "comment": ("comment_per_hour", 3600),
 }
 DEFAULT_PROTECTED_PATHS = (".github/workflows/",)
+# Operations that change something on GitHub, and the rate classes they use.
+# They are refused when the audit log or the counters cannot be written.
+WRITE_OPERATIONS = ("push", "pr_create", "pr_comment", "pr_review")
+WRITE_RATE_CLASSES = ("push", "pr_create", "comment")
 
 SECRET_RULES = tuple(
     (name, re.compile(pattern))
@@ -197,6 +202,17 @@ def protected_hit(path, protected):
         if lowered == entry or lowered.startswith(entry + "/") or entry.startswith(lowered + "/"):
             return True
     return False
+
+
+def path_refusal(path, mode, sha, protected):
+    """The fixed word for a changed path that a push must not carry, or None."""
+    if protected_hit(path, protected):
+        return "protected_path"
+    if mode == "160000":
+        return "submodule_not_allowed"
+    if set(sha) != {"0"} and secret_file_name(path):
+        return "secret_file"
+    return None
 
 
 def clip(value, limit=MAX_TEXT_CHARS):
@@ -320,7 +336,13 @@ class RateLimiter:
         except (OSError, ValueError):
             pass
 
-    def take(self, name, limit, window):
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(self.events, handle)
+        os.replace(tmp, self.path)
+
+    def take(self, name, limit, window, must_save=False):
         now = self.clock()
         stamps = [s for s in self.events.get(name, []) if now - window < s <= now]
         if len(stamps) >= limit:
@@ -330,12 +352,11 @@ class RateLimiter:
         stamps.append(now)
         self.events[name] = stamps
         try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(self.events, handle)
-            os.replace(tmp, self.path)
+            self.save()
         except OSError:
-            pass
+            log("the rate limits could not be saved")
+            if must_save:
+                raise BrokerError("state_unavailable")
 
 
 # -------------------------------------------------------------------- broker
@@ -390,11 +411,17 @@ class Broker:
             with open(self.audit_file, "a", encoding="utf-8") as handle:
                 handle.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.clock())), line))
         except OSError:
+            log("the audit log could not be written")
+
+    def check_state(self):
+        """OSError unless the audit log and the rate limits can be written right now."""
+        with open(self.audit_file, "a", encoding="utf-8"):
             pass
+        self.limiter.save()
 
     def rate(self, settings, name):
         key, window = RATE_CLASSES[name]
-        self.limiter.take(name, settings.limits[key], window)
+        self.limiter.take(name, settings.limits[key], window, must_save=name in WRITE_RATE_CLASSES)
 
     # ---- git
 
@@ -517,7 +544,8 @@ class Broker:
                 refs[name] = sha
         return refs
 
-    def known_commits(self, mirror, shas):
+    def known_objects(self, mirror, shas, kinds):
+        """Those of `shas` that the mirror has as one of `kinds` ("commit", "tag")."""
         if not shas:
             return []
         out = self.git_ok(
@@ -529,7 +557,7 @@ class Broker:
         known = []
         for line in out.decode("ascii", "replace").splitlines():
             parts = line.split(" ")
-            if len(parts) == 3 and parts[1] == "commit" and SHA.match(parts[0]):
+            if len(parts) == 3 and parts[1] in kinds and SHA.match(parts[0]):
                 known.append(parts[0])
         return known
 
@@ -667,10 +695,13 @@ class Broker:
         if not heads:
             raise BrokerError("empty_repository")
         result = {"default_branch": default, "heads": heads, "tags": tags}
-        exclude = self.known_commits(mirror, have)
+        exclude = self.known_objects(mirror, have, ("commit", "tag"))
         selection = ["--branches", "--tags"] + (["--not"] + exclude if exclude else [])
         new = self.git_ok(["rev-list", "--max-count=1"] + selection, "state_unavailable", mirror=mirror)
-        if not new.strip():
+        # An annotated tag on a commit the other side already has adds no
+        # commit, but its tag object still has to travel.
+        new_tags = set(self.known_objects(mirror, sorted(set(tags.values())), ("tag",))) - set(have)
+        if not new.strip() and not new_tags:
             fields["bytes"] = 0
             return result, None
         bundle = self.tmp_path(".bundle")
@@ -794,44 +825,70 @@ class Broker:
 
     # ---- operations: write
 
-    def inspect_commits(self, mirror, commits, settings, token):
+    def tree_diff(self, mirror, old, new):
+        """What `new` holds wherever it differs from `old`: {path: (mode, sha)}, zeros when deleted."""
+        out = self.git_ok(
+            ["diff-tree", "-r", "--raw", "-z", "--no-renames", "--no-abbrev", old, new], "bad_bundle", mirror=mirror
+        )
+        parts = out.split(b"\x00")
+        found = {}
+        for index in range(0, len(parts) - 1, 2):
+            words = parts[index].split(b" ")
+            if len(words) != 5 or not words[0].startswith(b":"):
+                raise BrokerError("bad_bundle")
+            found[parts[index + 1]] = (words[1].decode("ascii", "replace"), words[3].decode("ascii", "replace"))
+        return found
+
+    def off_default(self, mirror, commit, default):
+        """Paths where `commit` matches neither the default branch as GitHub has
+        it now nor a commit where its history last met that branch."""
+        tip = self.git_ok(
+            ["rev-parse", "--verify", "--quiet", "refs/heads/%s^{commit}" % default], "state_unavailable",
+            mirror=mirror,
+        ).decode("ascii", "replace").strip()
+        _, out = self.git(["merge-base", "--all", commit, tip], mirror=mirror)
+        states = [tip] + [sha for sha in out.decode("ascii", "replace").split() if SHA.match(sha) and sha != tip]
+        left = None
+        for state in states:
+            diff = self.tree_diff(mirror, state, commit)
+            left = set(diff) if left is None else left & set(diff)
+        return left
+
+    def inspect_commits(self, mirror, commits, settings, token, default):
         """Refuse the push if any new commit changes something it must not."""
         limits = settings.limits
         blobs = {}  # sha -> (path, commit) of the first place it was seen
         files = 0
         for commit in commits:
-            out = self.git_ok(
-                ["diff-tree", "-r", "-c", "--root", "--no-commit-id", "--raw", "-z", "--no-renames",
-                 "--no-abbrev", commit],
-                "bad_bundle",
-                mirror=mirror,
-            )
-            parts = out.split(b"\x00")
-            index = 0
-            while index + 1 < len(parts):
-                head, raw_path = parts[index], parts[index + 1]
-                index += 2
-                if not head.startswith(b":"):
-                    raise BrokerError("bad_bundle")
-                parents = len(head) - len(head.lstrip(b":"))
-                words = head[parents:].split(b" ")
-                if len(words) != 2 * (parents + 1) + 1:
-                    raise BrokerError("bad_bundle")
-                mode = words[parents].decode("ascii", "replace")
-                sha = words[2 * parents + 1].decode("ascii", "replace")
+            parents = self.git_ok(
+                ["rev-parse", commit + "^@"], "bad_bundle", mirror=mirror
+            ).decode("ascii", "replace").split()
+            # One comparison per parent. A combined diff ("-c") would hide what
+            # a merge takes over unchanged from one side, for example a workflow
+            # from another branch on GitHub.
+            diffs = [self.tree_diff(mirror, parent, commit) for parent in parents or [EMPTY_TREE]]
+            off_default = None
+            for raw_path in sorted(set().union(*diffs)):
+                mode, sha = next(diff[raw_path] for diff in diffs if raw_path in diff)
                 path = raw_path.decode("utf-8", "replace")
                 where = {"path": clip(path, 300), "commit": commit[:12]}
+                kind = path_refusal(path, mode, sha, settings.protected_paths)
+                if kind and len(diffs) > 1:
+                    # A merge may bring in what the default branch already has
+                    # (taking in main after a workflow changed there), nothing else.
+                    if off_default is None:
+                        off_default = self.off_default(mirror, commit, default)
+                    if raw_path not in off_default:
+                        kind = None
+                if kind:
+                    raise BrokerError(kind, **where)
+                if not all(raw_path in diff for diff in diffs):
+                    continue  # as in one parent: counted and read where that side changed it
                 files += 1
                 if files > limits["max_files"]:
                     raise BrokerError("too_many_files", limit=limits["max_files"])
-                if protected_hit(path, settings.protected_paths):
-                    raise BrokerError("protected_path", **where)
-                if mode == "160000":
-                    raise BrokerError("submodule_not_allowed", **where)
-                if set(sha) == {"0"}:
-                    continue  # deleted
-                if secret_file_name(path):
-                    raise BrokerError("secret_file", **where)
+                if set(sha) == {"0"} or mode == "160000":
+                    continue  # deleted, or a submodule entry the default branch has
                 if not SHA.match(sha):
                     raise BrokerError("bad_bundle")
                 blobs.setdefault(sha, where)
@@ -902,7 +959,9 @@ class Broker:
             if handle.read(16) not in (b"# v2 git bundle\n", b"# v3 git bundle\n"):
                 raise BrokerError("bad_bundle")
         self.rate(settings, "push")
-        self.refresh(repo, token)
+        default = self.refresh(repo, token)
+        if not default:
+            raise BrokerError("no_default_branch")  # nothing to compare protected paths with
         mirror = self.mirror_path(repo)
         target = "refs/heads/" + branch
         incoming = "refs/incoming/" + secrets.token_hex(8)
@@ -941,7 +1000,13 @@ class Broker:
             if not all(SHA.match(sha) for sha in listed):
                 raise BrokerError("bad_bundle")
             fields["commits"] = len(listed)
-            fields["files"] = self.inspect_commits(mirror, listed, settings, token)
+            fields["files"] = self.inspect_commits(mirror, listed, settings, token, default)
+            # The branch as a whole, whatever commits it is made of: it may start
+            # from, or contain, commits GitHub already has on another branch.
+            for raw_path in sorted(self.off_default(mirror, new, default)):
+                path = raw_path.decode("utf-8", "replace")
+                if protected_hit(path, settings.protected_paths):
+                    raise BrokerError("protected_path", path=clip(path, 300), commit=new[:12])
             # No "+", no --force: git refuses anything that is not a fast-forward
             # of what GitHub has at this moment. Hooks are off (core.hooksPath).
             status, _ = self.git(
@@ -1036,7 +1101,12 @@ class Broker:
                 raise BrokerError("bad_request")
             token = read_token(self.token_file)
             settings = load_settings(self.config_file)
-            result, send = self.OPERATIONS[op](self, request, settings, token, payload, fields)
+            if op in WRITE_OPERATIONS:
+                try:
+                    self.check_state()  # no record and no count, no write
+                except OSError:
+                    raise BrokerError("state_unavailable")
+            result, send =self.OPERATIONS[op](self, request, settings, token, payload, fields)
             reply = dict(result, ok=True)
             kind = "ok"
         except BrokerError as error:
@@ -1073,13 +1143,19 @@ def serve_connection(broker, connection):
         elif size > HARD_PAYLOAD_BYTES:
             return
         else:
+            # The bytes are always read, so that the client gets its answer, but
+            # kept only for a push within its limit. In every other case
+            # handle() names the reason itself (unknown_operation, bad_request,
+            # github_off, config_invalid, ...).
+            keep = request.get("op") == "push"
             too_large = False
-            if size:
+            if size and keep:
                 try:
-                    limit = load_settings(broker.config_file).limits["max_push_bytes"]
+                    read_token(broker.token_file)
+                    too_large = size > load_settings(broker.config_file).limits["max_push_bytes"]
                 except BrokerError:
-                    limit = 0
-                too_large = size > limit
+                    keep = False
+            if size:
                 deadline = time.monotonic() + PAYLOAD_TIMEOUT_SEC
                 payload = broker.tmp_path(".in")
                 remaining = size
@@ -1089,10 +1165,10 @@ def serve_connection(broker, connection):
                         if not chunk or time.monotonic() > deadline:
                             return
                         remaining -= len(chunk)
-                        if not too_large:
+                        if keep and not too_large:
                             out.write(chunk)
             if too_large:
-                broker.audit(str(request.get("op"))[:20], "too_large", {"bytes": size})
+                broker.audit("push", "too_large", {"bytes": size})
                 reply = {"ok": False, "error": "too_large"}
             else:
                 reply, send = broker.handle(request, payload)
@@ -1168,6 +1244,12 @@ def main(argv):
     state_dir = env.get("GITHUB_BROKER_STATE_DIR", "/state")
     os.umask(0o077)
     broker = Broker(config_dir, state_dir)
+    try:
+        broker.check_state()
+    except OSError as error:
+        # The rate limits and the audit log live there; without them nothing is served.
+        log("error: cannot write to the state folder %s (%s)" % (state_dir, error.strerror or type(error).__name__))
+        return 1
     try:
         read_token(broker.token_file)
         load_settings(broker.config_file)

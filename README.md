@@ -250,7 +250,9 @@ The client in the runner is a convenience, not a boundary: agy can run `python3`
 - **Requests**: one JSON object with a known `op` and exactly the fields that operation takes. An unknown field (`"draft": false`, `"event": "APPROVE"`, `"args": […]`) fails the whole request. Branch names are limited to `A-Z a-z 0-9 . _ / -`, with no `..`, no leading `-`, no empty or dot-leading parts.
 - **Where a push can go**: only `refs/heads/<branch>` with `<branch>` strictly under `branch_prefix` (for example `agy/`). `main` cannot be named. The broker runs `git push` without `+` or `--force`, after checking itself that the new commit descends from what GitHub has; if the branch moved in the meantime, git refuses.
 - **What a push may contain**. Every commit that GitHub does not have yet is looked at, not just the last one:
-  - a change to `.github/workflows/` (or other `protected_paths`), including through a merge commit, a case variant or replacing a parent folder with a link → `protected_path`;
+  - a change to `.github/workflows/` (or other `protected_paths`), including through a case variant or replacing a parent folder with a link → `protected_path`;
+  - merge commits are compared with each parent, not as a combined diff. Where a merge differs from any parent in a protected path, a submodule entry or a secret file name, the result must equal what the default branch has on GitHub now, or what it had where the merge's history last met it. So taking in `main` after a workflow changed there is fine; bringing a workflow over from another branch, or keeping an old one against `main` (`-s ours`), is not;
+  - the tip of the branch is checked the same way, whatever commits it is made of: its protected paths must match the default branch now or the common ancestor. A branch started on top of someone else's branch that changes workflows is therefore refused, even though no new commit touches them;
   - text that looks like a credential (GitHub / AWS / Google / Slack / Discord / `sk-…` keys, private-key headers, `"refresh_token": "…"`-style fields, the broker's own token), in a file or a commit message → `secret_detected`;
   - `.env`, `.env.*` (except `.example` / `.sample` / `.template` / `.dist`), `.netrc`, `.git-credentials`, `id_rsa` and similar, `*.pem`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks` → `secret_file`;
   - submodule entries → `submodule_not_allowed`;
@@ -259,7 +261,7 @@ The client in the runner is a convenience, not a boundary: agy can run `python3`
 - **Text sent to GitHub** (PR title and body, comments): length limits and the same credential patterns.
 - **Rates** (sliding window, kept across restarts): 10 pushes, 20 comments or reviews, 60 fetches and 300 reads per hour; 10 pull requests per day. Configurable in `limits`.
 - **The token** is read from the file for each request and handed to git through the process environment of the broker's own git child (`http.https://github.com/.extraheader`), never on a command line and never in a config file. Replies carry a fixed error word plus small details (a path, a rule name); nothing that git or GitHub printed is passed on, and a reply that would contain the token is replaced by `internal`. Only fine-grained tokens (`github_pat_…`) in a file with mode 600 are accepted.
-- **Record**: one line per request in `docker compose logs agy-github` and in `/state/audit.log` (rotated at 5 MB): operation, repository, branch or number, result, counts. No titles, bodies, file contents or token.
+- **Record**: one line per request in `docker compose logs agy-github` and in `/state/audit.log` (rotated at 5 MB): operation, repository, branch or number, result, counts. No titles, bodies, file contents or token. The record and the rate counters are what bounds agy, so the broker does not start when it cannot write them (the log names the folder), and refuses push, PR and comment requests with `state_unavailable` if writing stops working later; reading goes on.
 - **Reading**: text from GitHub (descriptions, comments, diffs) is printed between `<<<EXTERNAL-CONTENT …>>>` marker lines with a random value, as `fetch-page` does.
 
 ### Off by default
@@ -549,7 +551,7 @@ cp github-broker/config.example.json ~/.config/agy-bridge/github/config.json
 }
 ```
 
-- `id -u` が 1000 でない場合は、token を読めるように `AGY_GITHUB_UID` / `AGY_GITHUB_GID` を合わせます（`/state` ボリュームは uid 1000 の所有で作られるので、書き込めるか起動後に `docker compose --profile github logs agy-github` で確認してください）。
+- `id -u` が 1000 でない場合は、token を読めるように `AGY_GITHUB_UID` / `AGY_GITHUB_GID` を合わせます（`/state` ボリュームは uid 1000 の所有で作られるので、書き込めない場合 agy-github は起動せずに止まり、理由が `docker compose --profile github logs agy-github` に出ます）。
 - token と `config.json` は依頼のたびに読み直すので、書き換えに再起動は要りません。
 
 #### 3. 許可リストに 1 行足す

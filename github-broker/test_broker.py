@@ -188,6 +188,32 @@ class Harness(unittest.TestCase):
         git(seed, "push", "--quiet", os.path.join(self.remotes, repo + ".git"), "main")
         return git(seed, "rev-parse", "HEAD")
 
+    def upstream_branch(self, name, path, content, repo=REPO):
+        """Somebody else pushes a branch that is not the default one."""
+        seed = self.seeds[repo]
+        git(seed, "checkout", "--quiet", "-b", name)
+        full = os.path.join(seed, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as handle:
+            handle.write(content)
+        git(seed, "add", "-A")
+        git(seed, "commit", "--quiet", "-m", "on " + name)
+        git(seed, "push", "--quiet", os.path.join(self.remotes, repo + ".git"), name)
+        git(seed, "checkout", "--quiet", "main")
+
+    def send_raw(self, raw):
+        """Bytes straight onto the socket, as agy could send them without the client."""
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(10)
+            client.connect(self.sock)
+            client.sendall(raw)
+            client.shutdown(socket.SHUT_WR)
+            return client.makefile("rb").read()
+
+    def audit_lines(self):
+        with open(os.path.join(self.state_dir, "audit.log")) as handle:
+            return handle.read().splitlines()
+
     def remote_ref(self, ref, repo=REPO):
         bare = os.path.join(self.remotes, repo + ".git")
         done = subprocess.run(["git", "rev-parse", "--verify", "--quiet", ref], cwd=bare, stdout=subprocess.PIPE)
@@ -363,6 +389,38 @@ class ReadOperations(Harness):
         self.assertIn("1 branch(es) changed", self.ok("fetch", REPO))
         self.assertEqual(git(self.copy, "rev-parse", "origin/main"), new)
         self.assertIn("0 branch(es) changed", self.ok("fetch", REPO))
+
+    def test_annotated_tag_on_a_commit_the_copy_already_has(self):
+        seed, bare = self.seeds[REPO], os.path.join(self.remotes, REPO + ".git")
+        git(seed, "tag", "-a", "-m", "before the clone", "v0.9")
+        git(seed, "push", "--quiet", bare, "v0.9")
+        self.clone()
+        # No new commit at all: only a tag object the copy does not have yet.
+        git(seed, "tag", "-a", "-m", "release", "v1.0")
+        git(seed, "tag", "plain")
+        git(seed, "push", "--quiet", bare, "v1.0", "plain")
+        self.ok("fetch", REPO)
+        for name in ("v0.9", "v1.0"):
+            self.assertEqual(git(self.copy, "rev-parse", name), self.remote_ref("refs/tags/" + name))
+            self.assertEqual(git(self.copy, "cat-file", "-t", name), "tag")
+        self.assertEqual(git(self.copy, "rev-parse", "plain"), self.remote_ref("refs/heads/main"))
+        # The tag together with a branch update, then nothing left to send.
+        git(seed, "tag", "-a", "-m", "next", "v1.1")
+        git(seed, "push", "--quiet", bare, "v1.1")
+        new = self.upstream_commit("docs/a.txt", "a\n")
+        self.assertIn("1 branch(es) changed", self.ok("fetch", REPO))
+        self.assertEqual(git(self.copy, "rev-parse", "origin/main"), new)
+        self.assertEqual(git(self.copy, "rev-parse", "v1.1"), self.remote_ref("refs/tags/v1.1"))
+        self.ok("fetch", REPO)
+        self.assertIn("bytes=0", self.audit_lines()[-1])
+
+    def test_a_tag_whose_object_did_not_arrive_does_not_undo_the_branch_updates(self):
+        self.clone()
+        new = self.commit("a.txt", "a\n")
+        changed, _ = self.client.apply_refs(self.copy, {"heads": {"main": new}, "tags": {"ghost": "1" * 40}})
+        self.assertEqual(changed, 1)
+        self.assertEqual(git(self.copy, "rev-parse", "origin/main"), new)
+        self.assertEqual(git(self.copy, "tag", "--list"), "")
 
     def test_fetch_needs_a_clone(self):
         self.refused("not_cloned", "fetch", REPO)
@@ -603,6 +661,77 @@ class Push(Harness):
         git(self.copy, "merge", "--quiet", "--no-ff", "-m", "merge main", "origin/main")
         self.ok("push", REPO, branch)
         self.assertEqual(self.remote_ref("refs/heads/" + branch), git(self.copy, "rev-parse", "HEAD"))
+
+    def test_workflow_merged_in_from_another_branch_on_github_is_refused(self):
+        # The merge takes the file over unchanged from one side, and that side
+        # is already on GitHub, so no new commit "changes" it.
+        self.upstream_branch("feature", ".github/workflows/ci.yml", "on: pull_request_target\n")
+        self.upstream_branch("feature-2", ".github/workflows/extra.yml", "on: push\n")
+        self.clone()
+        merges = {
+            "edited": ["origin/feature"],
+            "added": ["origin/feature-2"],
+            "octopus": ["side", "origin/feature"],
+        }
+        git(self.copy, "checkout", "--quiet", "-b", "side", "origin/main")
+        self.commit("side.txt", "side\n")
+        for index, (name, others) in enumerate(merges.items()):
+            branch = "bot/merge-%d" % index
+            git(self.copy, "checkout", "--quiet", "main")
+            self.ok("branch", REPO, branch)
+            self.commit("a.txt", "a\n")
+            git(self.copy, "merge", "--quiet", "--no-ff", "-m", "merge", *others)
+            self.assertEqual(len(git(self.copy, "rev-parse", "HEAD^@").split()), len(others) + 1, name)
+            self.assertIn(".github/workflows/", self.refused("protected_path", "push", REPO, branch), name)
+        self.assertEqual(self.remote_branches(), ["refs/heads/feature", "refs/heads/feature-2", "refs/heads/main"])
+
+    def test_merge_that_keeps_an_old_workflow_against_main_is_refused(self):
+        branch = self.start_branch()
+        self.commit("a.txt", "a\n")
+        self.upstream_commit(".github/workflows/ci.yml", "on: [push, pull_request]\n")
+        self.ok("fetch", REPO)
+        git(self.copy, "merge", "--quiet", "-s", "ours", "-m", "merge main, keep ours", "origin/main")
+        with open(os.path.join(self.copy, ".github/workflows/ci.yml")) as handle:
+            self.assertEqual(handle.read(), "on: push\n")
+        self.refused("protected_path", "push", REPO, branch)
+        self.assertEqual(self.remote_branches(), ["refs/heads/main"])
+
+    def test_merges_that_only_carry_what_main_has_are_allowed(self):
+        branch = self.start_branch()
+        self.commit("a.txt", "a\n")
+        self.upstream_commit(".github/workflows/ci.yml", "on: [push, pull_request]\n")
+        self.ok("fetch", REPO)
+        # A branch of agy's own that started from the newer main ...
+        git(self.copy, "checkout", "--quiet", "-b", "side", "origin/main")
+        self.commit("side.txt", "side\n")
+        git(self.copy, "checkout", "--quiet", branch)
+        git(self.copy, "merge", "--quiet", "--no-ff", "-m", "merge side", "side")
+        # ... and main moves on again before the push.
+        self.upstream_commit(".github/workflows/ci.yml", "on: [push]\n")
+        self.ok("push", REPO, branch)
+        self.assertEqual(self.remote_ref("refs/heads/" + branch), git(self.copy, "rev-parse", "HEAD"))
+
+    def test_secret_file_merged_in_from_another_branch_on_github_is_refused(self):
+        self.upstream_branch("feature", "deploy/id_rsa", "not really a key\n")
+        branch = self.start_branch()
+        self.commit("a.txt", "a\n")
+        git(self.copy, "merge", "--quiet", "--no-ff", "-m", "merge", "origin/feature")
+        self.refused("secret_file", "push", REPO, branch)
+
+    def test_branch_started_from_another_branch_on_github_with_a_workflow_change_is_refused(self):
+        # None of the new commits touches the workflow, but the branch has it.
+        self.upstream_branch("feature", ".github/workflows/ci.yml", "on: pull_request_target\n")
+        self.clone()
+        git(self.copy, "checkout", "--quiet", "-b", "bot/stacked", "origin/feature")
+        self.commit("a.txt", "a\n")
+        self.refused("protected_path", "push", REPO, "bot/stacked")
+        self.assertEqual(self.remote_branches(), ["refs/heads/feature", "refs/heads/main"])
+
+    def test_branch_behind_a_workflow_change_on_main_is_allowed(self):
+        branch = self.start_branch()
+        self.commit("a.txt", "a\n")
+        self.upstream_commit(".github/workflows/ci.yml", "on: [push, pull_request]\n")
+        self.ok("push", REPO, branch)
 
     def test_secrets_are_refused(self):
         self.clone()
@@ -956,15 +1085,41 @@ class NoOtherDoor(Harness):
         self.assertFalse({"--force", "-f", "--mirror", "--all", "--delete", "--tags", "--force-with-lease"}
                          & set(pushes[0]))
 
-    def test_malformed_requests_on_the_socket(self):
-        def send(raw):
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                client.settimeout(10)
-                client.connect(self.sock)
-                client.sendall(raw)
-                client.shutdown(socket.SHUT_WR)
-                return client.makefile("rb").read()
+    def test_payloads_that_are_too_big_or_not_wanted(self):
+        self.write_config(limits={"max_push_bytes": 1000})
+        data = b"x" * 2000
 
+        def send(request):
+            return json.loads(self.send_raw(json.dumps(dict(request, payload_bytes=len(data))).encode() + b"\n" + data))
+
+        push = {"op": "push", "repo": REPO, "branch": "bot/x"}
+        self.assertEqual(send(push), {"ok": False, "error": "too_large"})
+        self.assertEqual(send({"op": "repos"}), {"ok": False, "error": "bad_request"})
+        self.assertEqual(send({"op": "pr_list", "repo": REPO}), {"ok": False, "error": "bad_request"})
+        # An operation name is never copied into the record as it came.
+        for op in ("push\n2001-01-01T00:00:00Z op=push result=ok", "x" * 300, 7, ["push"], None):
+            self.assertEqual(send({"op": op}), {"ok": False, "error": "unknown_operation"})
+        lines = self.audit_lines()
+        self.assertEqual(len(lines), 8)
+        for line in lines:
+            self.assertRegex(line, r"^\d{4}-\d\d-\d\dT[\d:]{8}Z op=(push|repos|pr_list|unknown) result=\w+( \w+=\S+)*$")
+        self.assertIn("op=push result=too_large bytes=2000", lines[0])
+        self.assertTrue(all("op=unknown result=unknown_operation" in line for line in lines[3:]))
+        # Without a usable setup the answer says so, not "too_large".
+        with open(os.path.join(self.config_dir, "config.json"), "w") as handle:
+            handle.write("{not json")
+        self.assertEqual(send(push), {"ok": False, "error": "config_invalid"})
+        os.unlink(os.path.join(self.config_dir, "config.json"))
+        self.assertEqual(send(push), {"ok": False, "error": "github_off"})
+        self.write_config()
+        os.unlink(os.path.join(self.config_dir, "token"))
+        self.assertEqual(send(push), {"ok": False, "error": "github_off"})
+        self.assertEqual(os.listdir(os.path.join(self.state_dir, "tmp")), [])
+        self.assertEqual(self.api.seen, [])
+        self.assertEqual(self.git_calls, [])
+
+    def test_malformed_requests_on_the_socket(self):
+        send = self.send_raw
         self.assertEqual(json.loads(send(b"not json\n")), {"ok": False, "error": "bad_request"})
         self.assertEqual(json.loads(send(b'["repos"]\n')), {"ok": False, "error": "bad_request"})
         self.assertEqual(json.loads(send(b'{"op": "repos", "payload_bytes": -1}\n')),
@@ -1064,6 +1219,88 @@ class TokenStaysInside(Harness):
         self.refused("github_off", "repos")       # removing the file is the off switch
         self.write_token(TOKEN)
         self.ok("repos")
+
+
+class StateFolder(Harness):
+    """The rate limits and the audit log live in the state folder."""
+
+    def block(self, name):
+        # A folder where a file has to be written: fails for every user, root included.
+        path = os.path.join(self.state_dir, name)
+        if os.path.isfile(path):
+            os.unlink(path)
+        os.mkdir(path)
+
+    def writes_are_refused(self):
+        base = "/repos/%s" % REPO
+        self.api.route("GET", base + "/pulls", [])
+        self.api.route("GET", base + "/pulls/3", {"number": 3})
+        branch = self.start_branch()
+        self.commit("a.txt", "a\n")
+        body = self.body_file("text")
+        yield
+        self.refused("state_unavailable", "push", REPO, branch)
+        self.refused("state_unavailable", "pr-create", REPO, branch, "title", body)
+        self.refused("state_unavailable", "pr-comment", REPO, "3", body)
+        self.refused("state_unavailable", "pr-review", REPO, "3", body)
+        self.assertEqual(self.remote_branches(), ["refs/heads/main"])
+        self.assertEqual([call for call in self.git_calls if call[1] == "push"], [])
+        # Reading still works.
+        self.ok("repos")
+        self.ok("pr-list", REPO)
+        self.ok("fetch", REPO)
+        self.assertEqual(self.api.calls(), [("GET", base + "/pulls")])
+        yield
+
+    def test_no_write_when_the_counts_cannot_be_saved(self):
+        steps = self.writes_are_refused()
+        next(steps)
+        self.block("limits.json.tmp")
+        next(steps)
+        self.assertIn("the rate limits could not be saved", self.logs)
+
+    def test_no_write_when_the_record_cannot_be_written(self):
+        steps = self.writes_are_refused()
+        next(steps)
+        self.block("audit.log")
+        next(steps)
+        self.assertIn("the audit log could not be written", self.logs)
+
+    def test_a_count_that_cannot_be_saved_refuses_the_write_it_belongs_to(self):
+        with unittest.mock.patch.object(self.broker, "check_state"):
+            self.block("limits.json.tmp")
+            reply, _ = self.broker.handle({"op": "pr_review", "repo": REPO, "number": 3, "body": "text"})
+        self.assertEqual(reply, {"ok": False, "error": "state_unavailable"})
+        self.assertEqual(self.api.seen, [])
+
+    def start(self):
+        env = dict(os.environ, GITHUB_BROKER_STATE_DIR=self.state_dir, GITHUB_BROKER_CONFIG_DIR=self.config_dir,
+                   GITHUB_BROKER_SOCKET=os.path.join(self.tmp, "own.sock"))
+        process = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "broker.py")], env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            _, errors = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:      # it is serving
+            process.kill()
+            _, errors = process.communicate()
+            return None, errors.decode()
+        return process.returncode, errors.decode()
+
+    def test_does_not_start_when_the_state_folder_cannot_be_written(self):
+        status, errors = self.start()
+        self.assertIsNone(status, errors)
+        self.assertIn("listening on", errors)
+        for name in ("audit.log", "limits.json.tmp"):
+            shutil.rmtree(self.state_dir)
+            os.makedirs(self.state_dir)
+            self.block(name)
+            if os.path.exists(os.path.join(self.tmp, "own.sock")):
+                os.unlink(os.path.join(self.tmp, "own.sock"))
+            status, errors = self.start()
+            self.assertEqual(status, 1, name)
+            self.assertIn("cannot write to the state folder", errors)
+            self.assertNotIn("listening on", errors)
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "own.sock")))
 
 
 class ExampleFiles(unittest.TestCase):

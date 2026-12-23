@@ -257,9 +257,13 @@ class Client:
             if name not in heads:
                 commands.append("delete refs/remotes/origin/%s" % name)
                 changed += 1
-        for name, sha in sorted(tags.items()):
-            if name not in have_tags:
-                commands.append("create refs/tags/%s %s" % (name, sha))
+        new_tags = sorted((name, sha) for name, sha in tags.items() if name not in have_tags)
+        if new_tags:
+            # Only tags whose object arrived: one that did not must not undo the branch updates.
+            _, found = self.git(repo_dir, ["cat-file", "--batch-check"],
+                                stdin=("\n".join(sha for _, sha in new_tags) + "\n").encode("ascii"))
+            present = {line.split(" ")[0] for line in found.splitlines() if not line.endswith(" missing")}
+            commands += ["create refs/tags/%s %s" % (name, sha) for name, sha in new_tags if sha in present]
         if commands:
             self.git(repo_dir, ["update-ref", "--stdin"], stdin=("\n".join(commands) + "\n").encode("utf-8"))
         default = reply.get("default_branch")
@@ -309,7 +313,10 @@ class Client:
 
     def cmd_fetch(self, repo):
         target = self.repo_dir(repo)
-        _, listed = self.git(target, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/"])
+        # What this copy already has: branch tips, and tags (so that a tag
+        # object is sent once, not with every fetch).
+        _, listed = self.git(target, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/",
+                                      "refs/tags/"])
         have = sorted({sha for sha in listed.split() if SHA.match(sha)})[:MAX_HAVE]
         bundle = self.tmp_file()
         try:

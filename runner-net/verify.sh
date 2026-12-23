@@ -76,7 +76,7 @@ expect_blocked() {
   fi
 }
 
-mkdir "$WORK/www" "$WORK/github"
+mkdir "$WORK/www" "$WORK/github" "$WORK/github-state"
 cp runner/settings.example.json "$WORK/runner-settings.json"
 cat > "$WORK/override.yml" <<EOF
 services:
@@ -90,6 +90,9 @@ services:
     image: agy-github:verify
     volumes:
       - $WORK/github:/config:ro
+      # The broker runs as this user here, and stops when it cannot write its
+      # state; the image's /state volume belongs to uid 1000.
+      - $WORK/github-state:/state
 EOF
 # The settings file must be the copy made above, not the one in the home folder.
 if ! compose config | grep 'runner-settings.json' | grep -q "$WORK/" \
@@ -232,6 +235,11 @@ if echo "$out" | grep -qx 'repository: example-owner/example-repo' && echo "$out
   pass "with a token file, the runner reaches the broker through the read-only socket folder"
 else
   fail "gh-broker repos through the socket: $out"
+fi
+if grep -q 'op=repos result=ok' "$WORK/github-state/audit.log" 2>/dev/null; then
+  pass "the broker writes its audit log"
+else
+  fail "no audit line for the request above"
 fi
 chmod 644 "$WORK/github/token"
 out=$(gh repos)
