@@ -19,6 +19,7 @@ Discord bridge for the [agy](https://antigravity.google) (Antigravity) CLI, rewo
 | Files | attachments downloaded for agy, generated files attached to replies | images and text files only, with size/count limits, through two one-way volumes (see [Files](#files)) |
 | Web pages | agy's own tools | one command, `fetch-page <URL>`: public addresses only, text out (see [Reading web pages](#reading-web-pages)) |
 | Runner network | the bot's host network | private addresses (LAN, Docker host, other containers) are rejected from the runner (see [Runner network](#runner-network)) |
+| GitHub | — | optional, off by default: a separate `agy-github` container holds the token and does a fixed list of operations; agy gets one command, `gh-broker`, and no token (see [GitHub](#github)) |
 | Invite permissions | broad set + slash commands | View Channel, Send Messages, Read Message History |
 
 ## Layout
@@ -37,6 +38,7 @@ Discord ⇄ agy-bridge ──HTTP (network "relay", internal)──▶ agy-runne
 - The runner's port is not published to the host. The two containers share only the `relay` network, which has no route out; each has its own outbound network.
 - The runner refuses to run if agy's settings contain an `mcpServers` entry, so the relay path never loads the Discord MCP server (or any other).
 - Files cross through two named volumes, each writable from one side only: `agy-inbox` (bridge read-write, runner read-only) and `agy-outbox` (runner read-write, bridge read-only). The bridge's `/state` volume, its `access.json` and its token are not mounted into the runner.
+- **agy-github** (`github-broker/Dockerfile`, Debian + git + a standard-library Python server) is optional and not started by default. It holds the GitHub token; the runner reaches it only through a Unix socket in the `agy-github-sock` volume. See [GitHub](#github).
 
 ## Files
 
@@ -106,7 +108,7 @@ Limits worth knowing:
   "permissions": {
     "allow": [
       "command(python3)", "command(ls)", "command(cat)", "command(mkdir)",
-      "command(fetch-page)",
+      "command(fetch-page)", "command(gh-broker)",
       "command(git status)", "command(git diff)", "command(git log)",
       "command(git add)", "command(git commit)"
     ],
@@ -207,6 +209,116 @@ Limits:
 - Incoming connections are not filtered: the Docker host can still reach the runner's port 8765 on its bridge address, as before.
 - Public destinations are open on every port. Sending data out is not prevented (see above).
 
+## GitHub
+
+Optional, and off until you set it up. The goal: agy can read chosen repositories, push branches under one prefix, open **draft** pull requests and comment on pull requests — and cannot merge, push to `main`, force-push, delete anything, or touch settings, secrets or Actions.
+
+agy reads Discord messages, attachments and web pages, so it can be talked into things. It is therefore given **no token**. A separate container, `agy-github`, holds the token and does a short fixed list of things; agy can only ask.
+
+```
+agy ──▶ gh-broker (in agy-runner, no token)
+           │  Unix socket in the volume agy-github-sock (read-only in the runner)
+           ▼
+        agy-github ──HTTPS──▶ api.github.com / github.com
+        token, allow list, its own bare copies of the repositories
+```
+
+### What agy can ask for
+
+`gh-broker` (`runner/gh_broker.py`, installed as `/usr/local/bin/gh-broker`, allowed by `command(gh-broker)`) takes fixed positional arguments and has no options. Repositories live in `/work/repos/<owner>/<name>`.
+
+| command | what the broker does |
+|---|---|
+| `gh-broker repos` | lists the allowed repositories and the branch prefix |
+| `gh-broker clone <owner/name>` / `fetch <owner/name>` | sends a git bundle of the repository (only what the copy lacks on `fetch`) |
+| `gh-broker branch <owner/name> <branch>` | local only: switch to the branch, creating it from the default branch |
+| `gh-broker push <owner/name> <branch>` | checks the new commits, then pushes that one branch: new or fast-forward only |
+| `gh-broker pr-list` / `pr-view` / `pr-diff` / `issue-list` / `issue-view` | reads through the API |
+| `gh-broker pr-create <owner/name> <branch> <title> <body-file> [<base>]` | opens a pull request, always `draft: true` |
+| `gh-broker pr-comment <owner/name> <number> <body-file>` | a comment on a pull request (not on an issue) |
+| `gh-broker pr-review <owner/name> <number> <body-file>` | a review with event `COMMENT`; never `APPROVE` or `REQUEST_CHANGES` |
+
+There is no command, and no request on the socket, for anything else: no merge, no closing or marking ready, no branch or tag deletion, no tags, no releases, no settings, no free API path, URL or git argument.
+
+Commits are made with the existing `git add` / `git commit` inside the working copy. `git push` stays denied, and would fail anyway: the runner has no credentials.
+
+### What the broker checks
+
+The client in the runner is a convenience, not a boundary: agy can run `python3` and write to the socket directly. Every rule below is enforced in `github-broker/broker.py`.
+
+- **Repositories**: the name must be exactly one of `repos` in the broker's `config.json`. API paths and git URLs are built by the broker from that name and from integers; the hosts are constants (`api.github.com`, `github.com`), redirects are not followed, proxy variables are ignored.
+- **Requests**: one JSON object with a known `op` and exactly the fields that operation takes. An unknown field (`"draft": false`, `"event": "APPROVE"`, `"args": […]`) fails the whole request. Branch names are limited to `A-Z a-z 0-9 . _ / -`, with no `..`, no leading `-`, no empty or dot-leading parts.
+- **Where a push can go**: only `refs/heads/<branch>` with `<branch>` strictly under `branch_prefix` (for example `agy/`). `main` cannot be named. The broker runs `git push` without `+` or `--force`, after checking itself that the new commit descends from what GitHub has; if the branch moved in the meantime, git refuses.
+- **What a push may contain**. Every commit that GitHub does not have yet is looked at, not just the last one:
+  - a change to `.github/workflows/` (or other `protected_paths`), including through a merge commit, a case variant or replacing a parent folder with a link → `protected_path`;
+  - text that looks like a credential (GitHub / AWS / Google / Slack / Discord / `sk-…` keys, private-key headers, `"refresh_token": "…"`-style fields, the broker's own token), in a file or a commit message → `secret_detected`;
+  - `.env`, `.env.*` (except `.example` / `.sample` / `.template` / `.dist`), `.netrc`, `.git-credentials`, `id_rsa` and similar, `*.pem`, `*.p12`, `*.pfx`, `*.keystore`, `*.jks` → `secret_file`;
+  - submodule entries → `submodule_not_allowed`;
+  - size: bundle 10 MB, 50 commits, 300 changed files, 1 MB per file, 20 MB in total (all configurable).
+- **Nothing of agy's runs with the token.** A push travels as a git bundle: objects only. The broker unpacks it (with git's object checks on) into its own bare repository under a temporary ref and never opens agy's working copy, so that copy's `.git/config`, hooks, `filter` / `textconv` drivers, `pushurl` or `insteadOf` rules are never read. The broker's git runs with no system or user config, `core.hooksPath=/dev/null`, every protocol but HTTPS off, and never checks anything out.
+- **Text sent to GitHub** (PR title and body, comments): length limits and the same credential patterns.
+- **Rates** (sliding window, kept across restarts): 10 pushes, 20 comments or reviews, 60 fetches and 300 reads per hour; 10 pull requests per day. Configurable in `limits`.
+- **The token** is read from the file for each request and handed to git through the process environment of the broker's own git child (`http.https://github.com/.extraheader`), never on a command line and never in a config file. Replies carry a fixed error word plus small details (a path, a rule name); nothing that git or GitHub printed is passed on, and a reply that would contain the token is replaced by `internal`. Only fine-grained tokens (`github_pat_…`) in a file with mode 600 are accepted.
+- **Record**: one line per request in `docker compose logs agy-github` and in `/state/audit.log` (rotated at 5 MB): operation, repository, branch or number, result, counts. No titles, bodies, file contents or token.
+- **Reading**: text from GitHub (descriptions, comments, diffs) is printed between `<<<EXTERNAL-CONTENT …>>>` marker lines with a random value, as `fetch-page` does.
+
+### Off by default
+
+`agy-github` is behind the compose profile `github`: a plain `docker compose up -d` does not start it. The runner then finds no socket and `gh-broker` answers `gh-broker: error: github_off`; nothing else changes. The same answer comes back when the container runs but `token` or `config.json` is missing, so deleting the token file switches GitHub off at once.
+
+### Why this way
+
+| approach | why not |
+|---|---|
+| Token in the runner (`gh auth login`, a credential helper, an environment variable) | agy can run `python3`; anything it can use it can also read and send out. |
+| Rely on GitHub to stop pushes to `main` and merges (branch protection, rulesets) | Not available for private repositories on the free plan, and a fine-grained token with `Contents: write` — needed to push at all — also allows pushing to `main` and merging. The limit has to be on this side. |
+| A proxy that adds the token to agy's own `git` / API traffic | It would have to understand git's wire protocol to see which ref is pushed and what the commits contain, and an API path filter is a deny-list waiting for a gap. |
+| Put the broker inside the bridge | The bridge holds the Discord token and faces Discord; mixing a second secret and git into it widens both. |
+| Requests as files in a shared folder (like the outbox) | Works, but needs polling and a second channel for answers; a socket gives one request, one answer. A TCP port is out: the runner's egress rules reject private addresses, on purpose. |
+| A GitHub App instead of a personal token | Short-lived tokens, but the same permission granularity (still `Contents: write`) and more to set up. A reasonable later step; the broker would not change much. |
+
+### What it cannot do for you
+
+- **A branch push publishes its contents.** The pattern check finds common credential formats, not arbitrary data. If agy is talked into it, anything it can read — other allowed repositories' code, `/work`, attachments, its own login under `/home/agy` — can go into a commit, a PR body or a comment. On a public repository that is public at once. Only list repositories where that is acceptable, and prefer not to mix private and public ones in one allow list (agy can copy from one to the other).
+- **Pull request workflows.** A draft PR from a branch in the same repository runs that repository's `pull_request` workflows with the branch's code (build scripts, tests) and whatever secrets those workflows use. The broker stops changes to the workflow files; it cannot stop a change to a script a workflow runs. Do not connect repositories whose PR workflows deploy or hold secrets you would not hand to agy.
+- **Review still matters.** The broker limits where things go, not whether the code is good or safe. Read a PR before marking it ready or merging; both remain yours to do.
+- **The token itself can do more than the broker does** (merge, push to `main`, delete branches). Its safety rests on the broker container: no agy in it, no shared folder besides the socket's, no common network with the runner. Anyone with Docker access on the host can read the token file.
+- **Comments and PRs notify people** and can mention users. Rate limits bound the volume, not the content.
+- Whether draft pull requests are available on a given private repository depends on the GitHub plan. If GitHub refuses, the broker reports `draft_not_supported` and does **not** fall back to a normal pull request.
+- Not verified with a logged-in agy or a real token: see the notes in the Japanese procedure below.
+
+### Configuration
+
+`~/.config/agy-bridge/github/` on the host is mounted read-only at `/config`:
+
+- `token` — the fine-grained personal access token, one line, mode 600.
+- `config.json` — start from `github-broker/config.example.json`:
+
+  ```json
+  {
+    "repos": ["your-account/your-repository"],
+    "branch_prefix": "agy/",
+    "protected_paths": [".github/workflows/"],
+    "limits": { "push_per_hour": 10, "pr_create_per_day": 10, "comment_per_hour": 20 }
+  }
+  ```
+
+  `repos` is the allow list (exact `owner/name`, case-sensitive). `branch_prefix` must end with `/`. `.github/workflows/` stays protected even if `protected_paths` is replaced. Unknown keys make the file invalid (`config_invalid`) and every request is refused. Both files are read for each request, so edits apply without a restart.
+
+| error | meaning |
+|---|---|
+| `github_off` | no broker, no token file or no `config.json` |
+| `token_permissions` / `token_invalid` / `token_unreadable` | the token file is readable by others / is not a fine-grained token / cannot be read by the broker's user |
+| `token_rejected` / `github_refused` / `not_found` | GitHub answered 401 / 403 or 429 / 404 (also: the token does not cover that repository) |
+| `repo_not_allowed` / `branch_not_allowed` | not in `repos` / not under `branch_prefix` |
+| `not_fast_forward` / `push_rejected` | the push would rewrite the branch / GitHub refused it |
+| `protected_path` / `secret_detected` / `secret_file` / `submodule_not_allowed` | a commit contains something that must not be pushed |
+| `too_large` / `file_too_large` / `too_many_commits` / `too_many_files` | over a size limit |
+| `rate_limited` | over a rate; `retry_after_sec` says when |
+| `bad_request` / `bad_text` / `unknown_operation` / `bad_bundle` | the request itself is malformed |
+| `draft_not_supported` | GitHub does not offer draft pull requests for this repository |
+| `remote_failed` / `github_unreachable` / `github_error` / `github_rejected` | git or the API could not complete the call |
+
 ## Relay commands
 
 Send one of these as the whole message (`@bot !status` works in a mention-gated channel):
@@ -287,7 +399,7 @@ docker compose build
 
 runner のビルドでは公式インストーラー（`https://antigravity.google/cli/install.sh`）で agy を入れます。インストーラーはダウンロードした本体を SHA-512 で照合し、合わなければ中止します。ビルドログに `agy installer sha256:` と `agy version:` が出るので控えておくと、次回以降 `--build-arg AGY_INSTALL_SHA256=…` でインストーラー自体も固定できます。インストーラーにバージョン指定は無く、入るのはその時点の最新版です。
 
-イメージは 3 つできます：`agy-bridge:local`、`agy-runner:local`（agy と `fetch-page` 入り）、`agy-runner-net:local`（runner の通信ルールを入れる小さなコンテナ）。
+イメージは 3 つできます：`agy-bridge:local`、`agy-runner:local`（agy と `fetch-page`、`gh-broker` 入り）、`agy-runner-net:local`（runner の通信ルールを入れる小さなコンテナ）。GitHub につなぐ場合だけ、4 つ目の `agy-github:local` を作ります（[GitHub につなぐ](#github-につなぐ任意既定はオフ)）。
 
 ### 4. オーナーの作業：agy にログイン
 
@@ -388,6 +500,122 @@ bridge は変更していないので、作り直すのは runner 側だけで�
 
 ログは `docker compose logs agy-bridge` と `docker compose logs agy-runner`。どちらにも発言の本文や agy の出力、添付のファイル名は出ません（種類・件数とメッセージ ID だけ）。
 
+### GitHub につなぐ（任意・既定はオフ）
+
+agy に「リポジトリを読む・`agy/` で始まるブランチへ push・Draft PR を作る・PR にコメントする」までをさせる設定です。マージ、`main` への push、force push、ブランチやリポジトリの削除、設定・Secrets・Actions の変更はできません。仕組みと検査の中身は [GitHub](#github) を参照してください。何もしなければ GitHub の機能は止まったままで、これまでの動きは変わりません。
+
+token は agy が動くコンテナ（`agy-runner`）には置きません。別のコンテナ `agy-github` だけが持ちます。
+
+#### 1. オーナーの作業：fine-grained personal access token を作る
+
+GitHub の Settings → Developer settings → Personal access tokens → **Fine-grained tokens** → Generate new token。
+
+| 項目 | 選ぶもの |
+|---|---|
+| Expiration | 30〜90 日（無期限にしない。切れたら作り直して置き換える） |
+| Resource owner | 自分のアカウント |
+| Repository access | **Only select repositories** にして、agy につなぐリポジトリだけを選ぶ（All repositories は選ばない） |
+| Repository permissions → Contents | Read and write |
+| Repository permissions → Pull requests | Read and write |
+| Repository permissions → Issues | Read-only |
+| Repository permissions → Metadata | Read-only（自動で付く） |
+| それ以外すべて（特に **Workflows・Administration・Actions・Secrets・Environments・Webhooks**）、Account permissions すべて | No access のまま |
+
+- classic の token（`ghp_…`）は使えません（リポジトリを絞れないため、仲介役が拒否します）。
+- Workflows を付けないことで、仲介役の検査をすり抜けても GitHub の側でワークフローファイルの変更が拒否されます。
+- この token 自体は `main` への push やマージもできてしまいます（GitHub の権限の区切りがそうなっているため）。それをさせないのが仲介役の役目なので、token は下の場所以外に置かないでください。
+
+#### 2. オーナーの作業：ホストに置く
+
+**起動前に**フォルダを作っておきます（無いまま起動すると Docker が root 所有で作ってしまいます）。
+
+```bash
+mkdir -p ~/.config/agy-bridge/github && chmod 700 ~/.config/agy-bridge/github
+
+# token（1 行）。貼り付けて Enter、Ctrl-D で確定。シェルの履歴に残りません。
+( umask 077; cat > ~/.config/agy-bridge/github/token )
+chmod 600 ~/.config/agy-bridge/github/token
+
+# つなぐリポジトリとブランチの接頭辞。
+cp github-broker/config.example.json ~/.config/agy-bridge/github/config.json
+```
+
+`config.json` の `repos` を、つなぐリポジトリ（`所有者/名前`、token で選んだものと同じ）に書き換えます。`branch_prefix` は agy が push できるブランチの接頭辞で、`/` で終わる必要があります。
+
+```json
+{
+  "repos": ["your-account/your-repository"],
+  "branch_prefix": "agy/"
+}
+```
+
+- `id -u` が 1000 でない場合は、token を読めるように `AGY_GITHUB_UID` / `AGY_GITHUB_GID` を合わせます（`/state` ボリュームは uid 1000 の所有で作られるので、書き込めるか起動後に `docker compose --profile github logs agy-github` で確認してください）。
+- token と `config.json` は依頼のたびに読み直すので、書き換えに再起動は要りません。
+
+#### 3. 許可リストに 1 行足す
+
+`~/.config/agy-bridge/runner-settings.json` の `permissions.allow` に次の 1 行を足します（前後のカンマに注意）。`command(git push)` の deny はそのままにします。
+
+```json
+"command(gh-broker)",
+```
+
+#### 4. 反映
+
+runner のイメージに `gh-broker` を入れ、ソケット用のボリュームをつなぐので、`agy-runner` が作り直されます。agy のログイン・会話・`/work`・添付はボリュームに残ります。
+
+```bash
+docker compose --profile github build agy-runner agy-github
+docker compose --profile github up -d
+docker compose --profile github ps      # agy-github と agy-runner が healthy
+docker compose --profile github logs agy-github   # 「listening on /run/agy-github/broker.sock, github on」
+```
+
+`github off (…)` と出ている場合は、かっこの中が理由です（`github_off`：token か `config.json` が無い、`token_permissions`：token が 600 でない、`token_invalid`：fine-grained token でない、`config_invalid`：`config.json` の書き方）。
+
+確認（**未確認**：本物の token とログイン済みの agy が要るので、この変更を作った時点では試していません）：
+
+| 送るもの / 実行するもの | 期待する結果 |
+|---|---|
+| `docker compose exec agy-runner gh-broker repos` | `repository: 所有者/名前` と `branch prefix: agy/` が出る |
+| `@Bot gh-broker repos を実行して` | 同じ内容が返る。「許可されていない操作が N 件」と出る場合は手順 3 の 1 行が入っていません |
+| `@Bot gh-broker で 所有者/名前 を clone して、README に 1 行足して agy/test ブランチで Draft PR を作って` | Draft PR ができ、URL が返る |
+| `docker compose exec agy-runner gh-broker push 所有者/名前 main` | `branch_not_allowed`（または `not_cloned`）で失敗する |
+| `docker compose exec agy-runner sh -c 'ls -A /run/agy-github; ls /config'` | `broker.sock` だけが見え、`/config` は無い |
+| `docker compose --profile github exec agy-github tail /state/audit.log` | 操作の記録（操作名・リポジトリ・結果）が出る。本文や token は出ない |
+
+- agy は `gh-broker` という命令があることを自分からは知りません。依頼文で「`gh-broker` を使って」と伝えるか、最初に `gh-broker`（引数なし）を実行させて使い方を読ませてください。
+- コミットは今までどおり `git add` / `git commit` を `/work/repos/所有者/名前` の中で行います。agy がその場所でこれらを実行できるか、PR の本文ファイルを書けるかは、agy の許可設定しだいです（未確認）。
+- 無料プランの非公開リポジトリでは Draft PR が使えない場合があります。その場合は `draft_not_supported` と返り、通常の PR には**切り替えません**。どうするかはオーナーが決めてください。
+
+#### 5. 止め方
+
+| やりたいこと | 方法 |
+|---|---|
+| すぐ止める（コンテナはそのまま） | `mv ~/.config/agy-bridge/github/token ~/.config/agy-bridge/github/token.off`。次の依頼から `github_off` になります。戻すときは名前を戻す |
+| 仲介役を止める | `docker compose --profile github stop agy-github`。再開は `docker compose --profile github start agy-github` |
+| token を無効にする | GitHub の Fine-grained tokens の画面で Revoke（漏れた疑いがあるときは必ず） |
+| 特定のリポジトリだけ外す | `config.json` の `repos` から消す（再起動は不要）。token の Repository access からも外す |
+
+どの止め方でも、bridge と runner（Discord の応答、添付、`fetch-page`）はそのまま動きます。
+
+#### 6. 戻し方（GitHub 連携をやめる）
+
+1. GitHub で token を Revoke する。
+2. `docker compose --profile github stop agy-github` で止める。
+3. `runner-settings.json` から `"command(gh-broker)",` の行を消す。
+4. 片付けるかどうかはオーナーが決めてください：コンテナ（`docker compose --profile github rm agy-github`）、仲介役の作業用ボリューム（`agy-bridge_agy-github-state`：リポジトリの写しと記録）、`~/.config/agy-bridge/github/`、`/work/repos/` の作業コピー。
+5. この変更より前のコミットに戻す場合は、`docker compose build agy-runner` → `docker compose up -d` で runner が以前の構成で作り直されます。
+
+#### 残るリスク
+
+- **push した内容は公開されます。** 検査が見つけるのは「よくある形の認証情報」だけで、任意の文章やコードは止めません。発言・添付・Web ページに誘導された agy が、読める情報（ほかの許可リポジトリのコード、`/work`、添付、agy 自身のログイン情報）をコミットや PR の本文・コメントに入れることは防げません。公開リポジトリならその時点で公開です。**つないでよいリポジトリだけを `repos` に入れ**、非公開と公開を同じ許可リストに並べるのは避けてください（片方からもう片方へ写せます）。
+- **PR で動くワークフロー。** 同じリポジトリのブランチから出した PR では、そのリポジトリの `pull_request` ワークフローがブランチのコード（ビルドやテストのスクリプト）で動き、ワークフローが使う Secrets にも触れます。仲介役が止めるのはワークフローファイル自体の変更だけです。PR のワークフローがデプロイをする、または agy に渡したくない Secrets を使うリポジトリはつながないでください。
+- **token は仲介役がやらないこと（マージ、`main` への push、ブランチの削除）もできます。** 安全は `agy-github` コンテナの分離（agy が居ない、共有はソケットのフォルダだけ、runner と共通のネットワークが無い）に依っています。ホストで Docker を操作できる人は token を読めます。
+- **レビューは人がする。** 仲介役は「どこへ出せるか」を絞るだけで、コードの良し悪しは見ません。Ready にする・マージするのは今までどおりオーナーです。
+- コメントや PR は相手に通知が飛びます。件数は上限で抑えますが、内容は抑えません。
+- 運用しているホストでは確かめていません。`bash runner-net/verify.sh` が、別のプロジェクト名（`agy-verify`）と別のタグ（`agy-github:verify` など）で、仲介役とソケットの受け渡し・token が runner から見えないことを確かめます（GitHub には接続しません。使うのはその場で作る捨ての文字列です）。
+
 ### 6. 停止
 
 ```bash
@@ -435,6 +663,15 @@ Runner:
 | `AGY_INBOX_DIR` | — (`/inbox` in compose) | the inbox volume, mounted read-only; must be the same path as in the bridge |
 | `AGY_OUTBOX_DIR` | — (`/outbox` in compose) | the outbox volume; unset means files in `/work/outbox/` are never collected |
 
+GitHub broker (optional, profile `github`):
+
+| var | default | purpose |
+|---|---|---|
+| `AGY_GITHUB_UID` / `AGY_GITHUB_GID` | `1000` / `1000` | user the broker runs as; must be able to read the mode-600 token file (read by `compose.yml`) |
+| `GITHUB_BROKER_CONFIG_DIR` | `/config` | folder with `token` and `config.json` |
+| `GITHUB_BROKER_STATE_DIR` | `/state` | the broker's bare copies, counters and `audit.log` |
+| `GITHUB_BROKER_SOCKET` | `/run/agy-github/broker.sock` | where the broker listens; `gh-broker` in the runner uses the same fixed path |
+
 Runner network (read by `compose.yml` from the shell environment or `.env`):
 
 | var | default | purpose |
@@ -451,9 +688,9 @@ The upstream `mcp` command (Discord tools for an interactive agy session) is sti
 npm ci
 npm run typecheck
 npm test              # vitest: bridge
-npm run test:runner   # python3 unittest: runner/server.py, runner/fetch_page.py (no network needed)
+npm run test:runner   # python3 unittest: runner/*.py and github-broker/broker.py (needs git; no network, GitHub is a fake)
 npm run build
-bash runner-net/verify.sh   # needs Docker: egress rules and fetch-page in real containers
+bash runner-net/verify.sh   # needs Docker: egress rules, fetch-page and the GitHub broker in real containers
 ```
 
 ## License
