@@ -523,6 +523,17 @@ class BuildArgsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             server.Config({"HOME": "/h", "AGY_MODEL": "--dangerously-skip-permissions"})
 
+    def test_commit_author_is_the_only_extra_thing_handed_to_agy(self):
+        plain = server.child_env(server.Config({"HOME": "/h", "SECRET_TOKEN": "x", "AGY_GIT_AUTHOR_NAME": " "}))
+        self.assertEqual(sorted(plain), ["HOME", "LANG", "NO_COLOR", "PATH", "TERM"])
+        config = server.Config({"HOME": "/h", "SECRET_TOKEN": "x", "AGY_GIT_AUTHOR_NAME": " Robot ",
+                                "AGY_GIT_AUTHOR_EMAIL": "robot@example.invalid"})
+        env = server.child_env(config)
+        self.assertEqual(sorted(env), ["AGY_GIT_AUTHOR_EMAIL", "AGY_GIT_AUTHOR_NAME", "HOME", "LANG", "NO_COLOR",
+                                       "PATH", "TERM"])
+        self.assertEqual((env["AGY_GIT_AUTHOR_NAME"], env["AGY_GIT_AUTHOR_EMAIL"]),
+                         ("Robot", "robot@example.invalid"))
+
     def test_refuses_an_auto_approve_flag_in_the_command(self):
         config = server.Config({"HOME": "/h"})
         config.command = "--dangerously-skip-permissions"

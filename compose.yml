@@ -83,6 +83,10 @@ services:
       AGY_TIMEOUT_SEC: "600"
       # Optional. Set AGY_MODEL in the shell or in .env; empty means agy's default.
       AGY_MODEL: ${AGY_MODEL:-}
+      # Who "gh-broker commit" writes into its commits. Optional; set them in
+      # the shell or in .env. Empty means gh-broker's defaults (see README).
+      AGY_GIT_AUTHOR_NAME: ${AGY_GIT_AUTHOR_NAME:-}
+      AGY_GIT_AUTHOR_EMAIL: ${AGY_GIT_AUTHOR_EMAIL:-}
       # Same paths as in the bridge, so a path means the same file on both sides.
       AGY_INBOX_DIR: /inbox
       AGY_OUTBOX_DIR: /outbox

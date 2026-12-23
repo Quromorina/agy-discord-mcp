@@ -73,6 +73,13 @@ class Config:
         # read-only for the bridge. Unset turns that direction off.
         self.inbox_dir = (env.get("AGY_INBOX_DIR") or "").strip().rstrip("/") or None
         self.outbox_dir = (env.get("AGY_OUTBOX_DIR") or "").strip().rstrip("/") or None
+        # Who "gh-broker commit" signs its commits as. Passed on as they are;
+        # gh-broker checks them and falls back to its defaults.
+        self.git_author = {
+            name: env[name].strip()
+            for name in ("AGY_GIT_AUTHOR_NAME", "AGY_GIT_AUTHOR_EMAIL")
+            if (env.get(name) or "").strip()
+        }
         base = os.path.join(home, ".gemini")
         self.settings_files = [
             os.path.join(base, "settings.json"),
@@ -111,13 +118,15 @@ def build_args(config, prompt, conversation_id=None, add_dir=None):
 
 def child_env(config):
     """A minimal environment: no tokens, nothing inherited by accident."""
-    return {
+    env = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": config.home,
         "LANG": "C.UTF-8",
         "TERM": "dumb",
         "NO_COLOR": "1",
     }
+    env.update(config.git_author)
+    return env
 
 
 def settings_problem(config):
