@@ -43,6 +43,7 @@ describe('runner/settings.example.json', () => {
       'command(cat)',
       'command(mkdir)',
       'command(fetch-page)',
+      'command(gh-broker)',
       'command(git status)',
       'command(git diff)',
       'command(git log)',
@@ -75,6 +76,13 @@ describe('runner/Dockerfile', () => {
     expect(dockerfile.indexOf('/usr/local/bin/fetch-page')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
     expect(read('runner', 'fetch_page.py').split('\n')[0]).toBe('#!/usr/bin/python3 -I')
   })
+
+  it('installs gh-broker the same way, and no GitHub client or credential', () => {
+    expect(dockerfile).toContain('COPY --chown=root:root --chmod=0755 gh_broker.py /usr/local/bin/gh-broker')
+    expect(dockerfile.indexOf('/usr/local/bin/gh-broker')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
+    expect(read('runner', 'gh_broker.py').split('\n')[0]).toBe('#!/usr/bin/python3 -I')
+    expect(dockerfile).not.toMatch(/\bgh\b(?!-broker)|credential|GITHUB_TOKEN|GH_TOKEN/)
+  })
 })
 
 describe('compose.yml', () => {
@@ -85,7 +93,30 @@ describe('compose.yml', () => {
     .join('\n')
   const bridge = compose.slice(compose.indexOf('\n  agy-bridge:'), compose.indexOf('\n  agy-runner:'))
   const runner = compose.slice(compose.indexOf('\n  agy-runner:'), compose.indexOf('\n  agy-runner-net:'))
-  const runnerNet = compose.slice(compose.indexOf('\n  agy-runner-net:'), compose.indexOf('\nnetworks:'))
+  const runnerNet = compose.slice(compose.indexOf('\n  agy-runner-net:'), compose.indexOf('\n  agy-github:'))
+  const github = compose.slice(compose.indexOf('\n  agy-github:'), compose.indexOf('\nnetworks:'))
+
+  it('keeps the GitHub broker off by default and its token away from agy', () => {
+    expect(github).toContain('profiles: [github]')
+    for (const setting of ['cap_drop: [ALL]', 'security_opt: ["no-new-privileges:true"]', 'read_only: true']) {
+      expect(github).toContain(setting)
+    }
+    expect(github).not.toContain('cap_add')
+    // Its own outbound network and nothing shared with the bridge or the runner.
+    expect(github).toContain('networks: [github-egress]')
+    expect(bridge + runner + runnerNet).not.toContain('github-egress')
+    // The token folder is mounted into the broker only, read-only.
+    expect(github).toContain('- ${HOME}/.config/agy-bridge/github:/config:ro')
+    expect(bridge + runner + runnerNet).not.toMatch(/agy-bridge\/github|agy-github-state|:\/config\b(?!\/access)/)
+    // The one shared thing is the socket folder: read-only in the runner, absent elsewhere.
+    expect(runner).toContain('- agy-github-sock:/run/agy-github:ro')
+    expect(github).toContain('- agy-github-sock:/run/agy-github\n')
+    expect(bridge + runnerNet).not.toContain('agy-github-sock')
+    // No agy, no Discord, none of the runner's folders.
+    expect(github).not.toMatch(/discord|agy-runner-home|agy-work|inbox|outbox|secrets:/i)
+    // Nothing waits for it: the other services start without it.
+    expect(bridge + runner + runnerNet).not.toMatch(/^\s+agy-github:\s*$/m)
+  })
 
   it('publishes no port and mounts no docker socket', () => {
     expect(compose).not.toMatch(/^\s*ports:/m)

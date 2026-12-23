@@ -16,6 +16,11 @@
 #   agy-outbox  files agy sends back. runner writes, bridge reads.
 # The bridge's /state and its token are never mounted into the runner.
 #
+#   agy-github  Optional (profile "github"). Holds the GitHub token and does a
+#               fixed list of GitHub operations for agy, which has no token.
+#               The runner talks to it through a Unix socket in the
+#               agy-github-sock volume (read-only in the runner).
+#
 # Files on the host, all owned by you (see "試験の手順" in README.md):
 #   ~/.config/agy-bridge/token                 bot token, one line, mode 600
 #   ~/.config/agy-bridge/access.json           copy of access.example.json
@@ -88,6 +93,9 @@ services:
       - agy-work:/work
       - agy-inbox:/inbox:ro
       - agy-outbox:/outbox
+      # Where agy-github puts its socket. Empty unless that service is started
+      # (it is off by default); read-only here.
+      - agy-github-sock:/run/agy-github:ro
       # What agy may do. Read-only, so a run cannot widen its own permissions.
       - ${HOME}/.config/agy-bridge/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
     # No network of its own: it joins agy-runner-net's, and only once the
@@ -142,6 +150,41 @@ services:
       timeout: 5s
       retries: 6
 
+  # Off by default: only started with "--profile github" (see "GitHub" in
+  # README.md). The one container with the GitHub token. agy-runner reaches it
+  # through a Unix socket in a shared folder and through nothing else: there
+  # is no common network, and the token folder is mounted here only.
+  agy-github:
+    profiles: [github]
+    build: ./github-broker
+    image: agy-github:local
+    init: true
+    restart: "no"
+    # Must match the owner of the token file so the mode-600 secret is readable.
+    user: "${AGY_GITHUB_UID:-1000}:${AGY_GITHUB_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 512m
+    tmpfs:
+      - /tmp
+    environment:
+      HOME: /tmp
+    volumes:
+      # The broker's own copies of the repositories, its counters and audit log.
+      - agy-github-state:/state
+      - agy-github-sock:/run/agy-github
+      # token (mode 600) and config.json. Without a token file every request
+      # is answered with "github_off".
+      - ${HOME}/.config/agy-bridge/github:/config:ro
+    networks: [github-egress]
+    healthcheck:
+      test: [CMD, /opt/agy-github/broker.py, check]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
 networks:
   # Bridge <-> runner only. No route out, nothing published.
   relay:
@@ -150,6 +193,8 @@ networks:
   bridge-egress: {}
   # Outbound access for the model API.
   runner-egress: {}
+  # Outbound access for github.com, used by agy-github only.
+  github-egress: {}
 
 secrets:
   discord_bot_token:
@@ -161,3 +206,5 @@ volumes:
   agy-work: {}
   agy-inbox: {}
   agy-outbox: {}
+  agy-github-state: {}
+  agy-github-sock: {}

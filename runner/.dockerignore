@@ -1,4 +1,5 @@
 test_server.py
 test_fetch_page.py
+test_gh_broker.py
 settings.example.json
 __pycache__

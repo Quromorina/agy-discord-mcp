@@ -42,6 +42,16 @@ RUN test "$(stat -c '%U:%G %a' /usr/local/bin/fetch-page)" = "root:root 755" \
  && test "$(head -n 1 /usr/local/bin/fetch-page)" = "#!/usr/bin/python3 -I" \
  && { /usr/local/bin/fetch-page 2>&1 || true; } | grep -q "usage: fetch-page <URL>"
 
+# gh-broker: the one command agy is given for GitHub (see gh_broker.py). It
+# holds no token; it only passes requests to the agy-github container through
+# the socket in /run/agy-github, which compose mounts read-only. Without that
+# container the folder is empty and the command answers "github_off".
+COPY --chown=root:root --chmod=0755 gh_broker.py /usr/local/bin/gh-broker
+RUN mkdir -p /run/agy-github && chmod 1777 /run/agy-github \
+ && test "$(stat -c '%U:%G %a' /usr/local/bin/gh-broker)" = "root:root 755" \
+ && test "$(head -n 1 /usr/local/bin/gh-broker)" = "#!/usr/bin/python3 -I" \
+ && { /usr/local/bin/gh-broker 2>&1 || true; } | grep -q "usage: gh-broker"
+
 USER agy
 ENV HOME=/home/agy
 WORKDIR /work
