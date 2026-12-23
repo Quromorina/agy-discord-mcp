@@ -42,6 +42,7 @@ describe('runner/settings.example.json', () => {
       'command(ls)',
       'command(cat)',
       'command(mkdir)',
+      'command(fetch-page)',
       'command(git status)',
       'command(git diff)',
       'command(git log)',
@@ -57,6 +58,23 @@ describe('runner/settings.example.json', () => {
     expect(settings.permissions.deny).toContain('command(git push)')
     expect(settings.mcpServers).toBeUndefined()
   })
+
+  it('opens the web through fetch-page only, not through a general client', () => {
+    const allow: string[] = settings.permissions.allow
+    expect(allow.filter(entry => /fetch/.test(entry))).toEqual(['command(fetch-page)'])
+    expect(allow.filter(entry => /curl|wget|nc\b|ssh|read_url|\bpython3 /.test(entry))).toEqual([])
+  })
+})
+
+describe('runner/Dockerfile', () => {
+  const dockerfile = read('runner', 'Dockerfile')
+
+  it('installs fetch-page root-owned, outside the folders agy can write', () => {
+    expect(dockerfile).toContain('COPY --chown=root:root --chmod=0755 fetch_page.py /usr/local/bin/fetch-page')
+    // Installed before the image switches to the unprivileged user.
+    expect(dockerfile.indexOf('/usr/local/bin/fetch-page')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
+    expect(read('runner', 'fetch_page.py').split('\n')[0]).toBe('#!/usr/bin/python3 -I')
+  })
 })
 
 describe('compose.yml', () => {
@@ -66,12 +84,35 @@ describe('compose.yml', () => {
     .filter(line => !line.trim().startsWith('#'))
     .join('\n')
   const bridge = compose.slice(compose.indexOf('\n  agy-bridge:'), compose.indexOf('\n  agy-runner:'))
-  const runner = compose.slice(compose.indexOf('\n  agy-runner:'), compose.indexOf('\nnetworks:'))
+  const runner = compose.slice(compose.indexOf('\n  agy-runner:'), compose.indexOf('\n  agy-runner-net:'))
+  const runnerNet = compose.slice(compose.indexOf('\n  agy-runner-net:'), compose.indexOf('\nnetworks:'))
 
   it('publishes no port and mounts no docker socket', () => {
     expect(compose).not.toMatch(/^\s*ports:/m)
     expect(compose).not.toContain('docker.sock')
-    expect(compose).not.toMatch(/privileged|network_mode|pid:\s*host/)
+    expect(compose).not.toMatch(/privileged|pid:\s*host/)
+    // The one network_mode is the runner joining agy-runner-net; never the host's.
+    expect(compose.match(/network_mode:.*/g)).toEqual(['network_mode: "service:agy-runner-net"'])
+  })
+
+  it('starts the runner only inside the namespace that has the egress rules', () => {
+    expect(runner).toContain('network_mode: "service:agy-runner-net"')
+    expect(runner).toMatch(/depends_on:\n\s+agy-runner-net:\n\s+condition: service_healthy/)
+    expect(runner).not.toMatch(/^\s*networks:/m)
+    expect(runnerNet).toMatch(/healthcheck:\n\s+test: \[CMD, \/usr\/local\/sbin\/firewall\.sh, check\]/)
+  })
+
+  it('keeps every capability away from the runner and the bridge', () => {
+    for (const service of [bridge, runner, runnerNet]) {
+      expect(service).toContain('cap_drop: [ALL]')
+      expect(service).toContain('security_opt: ["no-new-privileges:true"]')
+      expect(service).toContain('read_only: true')
+    }
+    expect(bridge).not.toContain('cap_add')
+    expect(runner).not.toContain('cap_add')
+    expect(runnerNet).toContain('cap_add: [NET_ADMIN, NET_RAW]')
+    // The container with NET_ADMIN gets no volume, no secret and no token.
+    expect(runnerNet).not.toMatch(/volumes:|secrets:|discord|\/home\/agy|\/work|inbox|outbox/i)
   })
 
   it('gives the token to the bridge only, as a secret file', () => {
@@ -84,7 +125,9 @@ describe('compose.yml', () => {
 
   it('shares only an internal network between the two services', () => {
     expect(bridge).toContain('networks: [relay, bridge-egress]')
-    expect(runner).toContain('networks: [relay, runner-egress]')
+    // The runner's side of both networks is held by agy-runner-net, under the runner's name.
+    expect(runnerNet).toMatch(/networks:\n\s+relay:\n\s+aliases: \[agy-runner\]\n\s+runner-egress: \{\}/)
+    expect(bridge).not.toContain('runner-egress')
     expect(compose).toMatch(/\n  relay:\n    internal: true/)
   })
 
@@ -116,6 +159,48 @@ describe('compose.yml', () => {
   it('mounts access.json and the runner settings read-only', () => {
     expect(bridge).toContain('/config/access.json:ro')
     expect(runner).toContain('/home/agy/.gemini/antigravity-cli/settings.json:ro')
+  })
+})
+
+describe('runner-net/firewall.sh', () => {
+  const script = read('runner-net', 'firewall.sh')
+  const blocked = script
+    .slice(script.indexOf('BLOCKED_V4="'), script.indexOf('"\n\nhas_ipv6'))
+    .split('\n')
+    .filter(line => /^\d/.test(line))
+
+  it('rejects the private and special IPv4 ranges', () => {
+    expect(blocked).toEqual([
+      '0.0.0.0/8',
+      '10.0.0.0/8',
+      '100.64.0.0/10',
+      '127.0.0.0/8',
+      '169.254.0.0/16',
+      '172.16.0.0/12',
+      '192.0.0.0/24',
+      '192.0.2.0/24',
+      '192.88.99.0/24',
+      '192.168.0.0/16',
+      '198.18.0.0/15',
+      '198.51.100.0/24',
+      '203.0.113.0/24',
+      '224.0.0.0/4',
+      '240.0.0.0/4',
+    ])
+  })
+
+  it('refuses the same IPv4 ranges as fetch-page', () => {
+    const fetchPage = read('runner', 'fetch_page.py')
+    const list = fetchPage.slice(fetchPage.indexOf('_BLOCKED_V4 = '), fetchPage.indexOf('# IPv6: only global'))
+    expect(list.match(/\d+\.\d+\.\d+\.\d+\/\d+/g)).toEqual(blocked)
+  })
+
+  it('closes the chain before adding rules and leaves the nat table alone', () => {
+    const apply = script.slice(script.indexOf('apply() {'), script.indexOf('case "${1:-run}"'))
+    const lines = apply.split('\n').map(line => line.trim()).filter(line => line.startsWith('$ip'))
+    expect(lines[0]).toBe('$ipt -P OUTPUT DROP')
+    expect(lines).toContain('$ip6t -P OUTPUT DROP')
+    expect(script).not.toMatch(/-t nat|-t mangle|INPUT|FORWARD/)
   })
 })
 

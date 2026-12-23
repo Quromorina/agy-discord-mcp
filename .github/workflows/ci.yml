@@ -23,6 +23,16 @@ jobs:
       - run: npm run test:runner
       - run: npm run build
 
+  # Builds the two runner images and checks them as running containers: the
+  # egress rules, the relay path, and how fetch-page is installed. agy is
+  # installed in the image but never run, so no login is involved.
+  runner-containers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config --quiet
+      - run: bash runner-net/verify.sh
+
   test-windows:
     runs-on: windows-latest
     steps:
