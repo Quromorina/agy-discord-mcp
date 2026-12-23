@@ -108,6 +108,11 @@ describe('compose.yml', () => {
     }
   })
 
+  it('lets the runner model be chosen from outside, empty by default', () => {
+    expect(runner).toContain('AGY_MODEL: ${AGY_MODEL:-}')
+    expect(bridge).not.toContain('AGY_MODEL')
+  })
+
   it('mounts access.json and the runner settings read-only', () => {
     expect(bridge).toContain('/config/access.json:ro')
     expect(runner).toContain('/home/agy/.gemini/antigravity-cli/settings.json:ro')
