@@ -226,6 +226,9 @@ def checked_addresses(target, resolve):
         address = str(check_address(text))
         if address not in addresses:
             addresses.append(address)
+    # All of them were checked; IPv4 is tried first because the runner's
+    # network has no IPv6 route, and only the first few addresses are tried.
+    addresses.sort(key=lambda address: ":" in address)
     return addresses
 
 
@@ -249,7 +252,7 @@ class Page:
     status: int
     content_type: str
     text: str
-    truncated: list     # reasons, empty when nothing was cut
+    truncated: list     # keys of _CUT_REASONS, empty when nothing was cut
 
 
 def _open(target, addresses, deadline, connect, tls_context, limits):
@@ -298,7 +301,7 @@ def _read_body(response, sock, deadline, limits):
         raise FetchError("encoding_not_supported", "the response uses a compression that is not supported")
     received = 0
     body = bytearray()
-    truncated = False
+    truncated = None    # or a key of _CUT_REASONS
     while not truncated:
         sock.settimeout(deadline.io_timeout())
         chunk = response.read1(16384)
@@ -307,25 +310,35 @@ def _read_body(response, sock, deadline, limits):
         received += len(chunk)
         if received > limits.max_bytes:
             chunk = chunk[:limits.max_bytes - (received - len(chunk))]
-            truncated = True
+            truncated = "download"
         if inflater is not None:
             # Never inflate more than one byte past the room that is left.
             data = inflater.decompress(chunk, limits.max_bytes - len(body) + 1)
             if inflater.unconsumed_tail:
-                truncated = True
+                truncated = "download"
         else:
             data = chunk
         body += data
         if len(body) > limits.max_bytes:
             del body[limits.max_bytes:]
-            truncated = True
+            truncated = "download"
+    if inflater is not None and received and not truncated:
+        # The gzip stream stopped before its end, or more data followed it.
+        if not inflater.eof or inflater.unused_data:
+            truncated = "compressed"
     return bytes(body), truncated
+
+
+# type/subtype as short plain tokens; anything else counts as no type at all.
+_MEDIA_RE = re.compile(r"[a-z0-9][a-z0-9.+-]{0,30}/[a-z0-9][a-z0-9.+-]{0,60}")
 
 
 def _media_type(response):
     header = response.getheader("Content-Type") or ""
     media, _, rest = header.partition(";")
     media = media.strip().lower()
+    if not _MEDIA_RE.fullmatch(media):
+        media = ""
     charset = None
     match = re.search(r"charset\s*=\s*\"?([A-Za-z0-9._:-]+)", rest, re.IGNORECASE)
     if match:
@@ -337,6 +350,12 @@ def _is_json(media):
     return media == "application/json" or (media.startswith("application/") and media.endswith("+json"))
 
 
+# Character sets that web pages use, by the name codecs.lookup() gives them.
+_CHARSET_RE = re.compile(
+    r"utf-8|ascii|iso8859-\d{1,2}|cp(125\d|874|866|932|949)|koi8-[ru]|mac-roman|gbk|gb2312|gb18030"
+    r"|big5(hkscs)?|euc-jp|euc-kr|iso2022-jp|shift-jis|utf-16(-[bl]e)?")
+
+
 def _decode(body, charset, sniff_meta):
     if body.startswith(codecs.BOM_UTF8):
         return body[len(codecs.BOM_UTF8):].decode("utf-8", "replace")
@@ -345,10 +364,16 @@ def _decode(body, charset, sniff_meta):
         if match:
             charset = match.group(1).decode("ascii")
     try:
-        codecs.lookup(charset or "utf-8")
+        name = codecs.lookup(charset or "utf-8").name.replace("_", "-")
     except LookupError:
-        charset = "utf-8"
-    return body.decode(charset or "utf-8", "replace")
+        name = "utf-8"
+    # Python's codec table also holds things a page has no business naming:
+    # byte transforms (hex, base64, zlib, rot_13 ...), which bytes.decode
+    # refuses with a LookupError, and codecs such as punycode that take
+    # minutes on a large body. Anything not on the list is read as UTF-8.
+    if not _CHARSET_RE.fullmatch(name):
+        name = "utf-8"
+    return body.decode(name, "replace")
 
 
 def fetch(url, *, resolve=system_resolve, connect=system_connect, tls_context=None, limits=Limits()):
@@ -377,7 +402,11 @@ def fetch(url, *, resolve=system_resolve, connect=system_connect, tls_context=No
                 continue
             media, charset = _media_type(response)
             is_html = media in HTML_TYPES
-            if not (is_html or media in PLAIN_TYPES or _is_json(media)):
+            if _is_json(media):
+                # Reported under one fixed name, so the content-type line of
+                # the result only ever holds a value from the two lists above.
+                media = "application/json"
+            elif not (is_html or media in PLAIN_TYPES):
                 raise FetchError("type_not_allowed", "only HTML, plain text, Markdown and JSON are read")
             body, cut = _read_body(response, sock, deadline, limits)
             status = response.status
@@ -394,15 +423,18 @@ def fetch(url, *, resolve=system_resolve, connect=system_connect, tls_context=No
         finally:
             if sock is not None:
                 sock.close()
-        text = _decode(body, charset, is_html)
-        text = html_to_text(text, target.url) if is_html else text
-        return finish(target.url, status, media, text, cut, limits)
+        try:
+            text = _decode(body, charset, is_html)
+            text = html_to_text(text, target.url) if is_html else text
+            return finish(target.url, status, media, text, cut, limits)
+        except Exception:
+            raise FetchError("bad_content", "the page could not be turned into text") from None
     raise FetchError("too_many_redirects", "more redirects than the limit")
 
 
 def finish(url, status, media, text, cut, limits):
     text = clean_text(text)
-    truncated = ["download"] if cut else []
+    truncated = [cut] if cut else []
     if len(text) > limits.max_chars:
         text = text[:limits.max_chars]
         truncated.append("output")
@@ -539,6 +571,16 @@ def html_to_text(markup, base_url):
 # ------------------------------------------------------------------- output
 
 _MARKER_RE = re.compile(r"EXTERNAL[\s_-]*CONTENT", re.IGNORECASE)
+_CUT_REASONS = {
+    "download": "download limit reached",
+    "output": "output limit reached",
+    "compressed": "compressed data was incomplete",
+}
+
+
+def _percent_first(match):
+    word = match.group(0)
+    return f"%{ord(word[0]):02X}{word[1:]}"
 
 
 def render(page, nonce=None):
@@ -547,13 +589,18 @@ def render(page, nonce=None):
     # The page cannot write a marker line: it does not know the random value,
     # and the marker word itself is rewritten wherever the page uses it.
     body = _MARKER_RE.sub("EXTERNAL_CONTENT", page.text)
+    # Above the markers there are only fixed words, the status number and the
+    # final URL. The URL is ASCII without spaces or line breaks (parse_url); if
+    # it spells the marker word, that word's first letter is percent-encoded,
+    # which still names the same page.
+    url = _MARKER_RE.sub(_percent_first, page.url)
     if page.truncated:
-        truncated = "yes (" + ", ".join(f"{part} limit reached" for part in page.truncated) + ")"
+        truncated = "yes (" + ", ".join(_CUT_REASONS[part] for part in page.truncated) + ")"
     else:
         truncated = "no"
     return (
         "fetch-page result\n"
-        f"url: {page.url}\n"
+        f"url: {url}\n"
         f"status: {page.status}\n"
         f"content-type: {page.content_type}\n"
         f"truncated: {truncated}\n"
@@ -574,12 +621,16 @@ def main(argv):
         return 2
     signal.alarm(HARD_LIMIT_SECONDS)
     try:
-        page = fetch(argv[0])
+        rendered = render(fetch(argv[0]))
     except FetchError as error:
         print(f"fetch-page: error: {error.kind}: {error.detail}", file=sys.stderr)
         return 1
+    except Exception as error:
+        # Only the name of the exception class: its message could quote the page.
+        print(f"fetch-page: error: internal_error: unexpected {type(error).__name__}", file=sys.stderr)
+        return 1
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    sys.stdout.write(render(page))
+    sys.stdout.write(rendered)
     return 0
 
 
