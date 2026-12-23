@@ -543,6 +543,21 @@ class Push(Harness):
         reply, _ = self.broker.handle({"op": "push", "repo": REPO, "branch": "bot/x"})
         self.assertEqual(reply["error"], "bad_request")
 
+    def test_a_pointer_to_another_repository_is_not_a_bundle(self):
+        # A "gitdir:" file would make git read from a repository of the sender's
+        # choosing on the broker's disk (for example the copy of another project).
+        other = os.path.join(self.remotes, OTHER + ".git")
+        git(other, "branch", "bot/x", "main")
+        fetches_before = len([call for call in self.git_calls if call[1] == "fetch"])
+        for content in (b"gitdir: " + other.encode() + b"\n", other.encode(), b""):
+            path = os.path.join(self.tmp, "pointer")
+            with open(path, "wb") as handle:
+                handle.write(content)
+            reply, _ = self.broker.handle({"op": "push", "repo": REPO, "branch": "bot/x"}, path)
+            self.assertEqual(reply["error"], "bad_bundle", content)
+        self.assertEqual(len([call for call in self.git_calls if call[1] == "fetch"]), fetches_before)
+        self.assertEqual(self.remote_branches(), ["refs/heads/main"])
+
     def test_workflow_changes_are_refused(self):
         cases = {
             "edit": lambda: self.commit(".github/workflows/ci.yml", "on: pull_request\n"),

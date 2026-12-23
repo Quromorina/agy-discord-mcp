@@ -896,6 +896,11 @@ class Broker:
         if payload is None:
             raise BrokerError("bad_request")
         fields["bytes"] = os.path.getsize(payload)
+        # Must be a bundle file and nothing else. git would also accept a path
+        # to a repository, or a one-line "gitdir: <path>" file pointing at one.
+        with open(payload, "rb") as handle:
+            if handle.read(16) not in (b"# v2 git bundle\n", b"# v3 git bundle\n"):
+                raise BrokerError("bad_bundle")
         self.rate(settings, "push")
         self.refresh(repo, token)
         mirror = self.mirror_path(repo)
