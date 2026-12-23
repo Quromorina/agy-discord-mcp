@@ -34,6 +34,14 @@ RUN useradd --uid 1000 --create-home --shell /usr/sbin/nologin agy \
 
 COPY server.py /opt/agy-runner/server.py
 
+# fetch-page: the one way agy is given to read a web page (see fetch_page.py).
+# Root-owned like agy itself, so a run cannot edit it, and started with
+# "python3 -I" by its first line, so it loads no code from /work or PYTHONPATH.
+COPY --chown=root:root --chmod=0755 fetch_page.py /usr/local/bin/fetch-page
+RUN test "$(stat -c '%U:%G %a' /usr/local/bin/fetch-page)" = "root:root 755" \
+ && test "$(head -n 1 /usr/local/bin/fetch-page)" = "#!/usr/bin/python3 -I" \
+ && { /usr/local/bin/fetch-page 2>&1 || true; } | grep -q "usage: fetch-page <URL>"
+
 USER agy
 ENV HOME=/home/agy
 WORKDIR /work

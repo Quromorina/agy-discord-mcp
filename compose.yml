@@ -6,6 +6,11 @@
 # The runner's HTTP port is not published to the host. The only network the two
 # containers share is "relay", which has no route to the outside.
 #
+#   agy-runner-net  Holds the runner's network namespace and puts egress rules
+#                   in it before the runner starts: nothing on a private
+#                   address (home LAN, the Docker host, other containers) can
+#                   be reached from the runner. See runner-net/firewall.sh.
+#
 # Files cross between the two through two volumes, each writable on one side:
 #   agy-inbox   Discord attachments. bridge writes, runner reads.
 #   agy-outbox  files agy sends back. runner writes, bridge reads.
@@ -85,7 +90,13 @@ services:
       - agy-outbox:/outbox
       # What agy may do. Read-only, so a run cannot widen its own permissions.
       - ${HOME}/.config/agy-bridge/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
-    networks: [relay, runner-egress]
+    # No network of its own: it joins agy-runner-net's, and only once the
+    # egress rules there are in place. The runner itself has no capability
+    # (cap_drop: ALL above), so nothing running in it can change the rules.
+    network_mode: "service:agy-runner-net"
+    depends_on:
+      agy-runner-net:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -93,6 +104,41 @@ services:
         - -c
         - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3)"
       interval: 10s
+      timeout: 5s
+      retries: 6
+
+  agy-runner-net:
+    build: ./runner-net
+    image: agy-runner-net:local
+    init: true
+    restart: "no"
+    read_only: true
+    # The one place with NET_ADMIN (NET_RAW is for hosts where only the legacy
+    # iptables works). It applies the rules, then only sleeps: no agy, no
+    # volume, no listening port.
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 64m
+    tmpfs:
+      - /run
+    # Public resolvers, so that name lookups do not depend on a resolver inside
+    # the LAN. To use another one, set both variables; a private address is
+    # then opened for port 53 only.
+    dns:
+      - ${AGY_RUNNER_DNS_1:-1.1.1.1}
+      - ${AGY_RUNNER_DNS_2:-8.8.8.8}
+    environment:
+      RUNNER_DNS_SERVERS: "${AGY_RUNNER_DNS_1:-1.1.1.1} ${AGY_RUNNER_DNS_2:-8.8.8.8}"
+    networks:
+      # The bridge keeps calling http://agy-runner:8765.
+      relay:
+        aliases: [agy-runner]
+      runner-egress: {}
+    healthcheck:
+      test: [CMD, /usr/local/sbin/firewall.sh, check]
+      interval: 5s
       timeout: 5s
       retries: 6
 

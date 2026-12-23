@@ -5,6 +5,7 @@
       "command(ls)",
       "command(cat)",
       "command(mkdir)",
+      "command(fetch-page)",
       "command(git status)",
       "command(git diff)",
       "command(git log)",
