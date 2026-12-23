@@ -88,6 +88,26 @@ describe('compose.yml', () => {
     expect(compose).toMatch(/\n  relay:\n    internal: true/)
   })
 
+  it('shares two one-way file volumes and never the bridge state', () => {
+    const mounts = (service: string) =>
+      service
+        .split('\n')
+        .map(line => line.trim())
+        .filter(line => /^- agy-(inbox|outbox|bridge-state)/.test(line))
+    // Attachments: bridge writes, runner reads. Replies: runner writes, bridge reads.
+    expect(mounts(bridge)).toEqual([
+      '- agy-bridge-state:/state',
+      '- agy-inbox:/inbox',
+      '- agy-outbox:/outbox:ro',
+    ])
+    expect(mounts(runner)).toEqual(['- agy-inbox:/inbox:ro', '- agy-outbox:/outbox'])
+    expect(runner).not.toMatch(/bridge-state|\/state|\/config\/access/)
+    for (const service of [bridge, runner]) {
+      expect(service).toContain('AGY_INBOX_DIR: /inbox')
+      expect(service).toContain('AGY_OUTBOX_DIR: /outbox')
+    }
+  })
+
   it('mounts access.json and the runner settings read-only', () => {
     expect(bridge).toContain('/config/access.json:ro')
     expect(runner).toContain('/home/agy/.gemini/antigravity-cli/settings.json:ro')

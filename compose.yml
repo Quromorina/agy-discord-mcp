@@ -6,6 +6,11 @@
 # The runner's HTTP port is not published to the host. The only network the two
 # containers share is "relay", which has no route to the outside.
 #
+# Files cross between the two through two volumes, each writable on one side:
+#   agy-inbox   Discord attachments. bridge writes, runner reads.
+#   agy-outbox  files agy sends back. runner writes, bridge reads.
+# The bridge's /state and its token are never mounted into the runner.
+#
 # Files on the host, all owned by you (see "試験の手順" in README.md):
 #   ~/.config/agy-bridge/token                 bot token, one line, mode 600
 #   ~/.config/agy-bridge/access.json           copy of access.example.json
@@ -37,10 +42,14 @@ services:
       AGY_RUNNER_URL: http://agy-runner:8765/run
       AGY_RESUME_BY_CHANNEL: "true"
       AGY_TIMEOUT_MS: "600000"
+      AGY_INBOX_DIR: /inbox
+      AGY_OUTBOX_DIR: /outbox
     secrets:
       - discord_bot_token
     volumes:
       - agy-bridge-state:/state
+      - agy-inbox:/inbox
+      - agy-outbox:/outbox:ro
       - ${HOME}/.config/agy-bridge/access.json:/config/access.json:ro
     networks: [relay, bridge-egress]
     depends_on:
@@ -62,11 +71,16 @@ services:
     environment:
       AGY_WORKDIR: /work
       AGY_TIMEOUT_SEC: "600"
+      # Same paths as in the bridge, so a path means the same file on both sides.
+      AGY_INBOX_DIR: /inbox
+      AGY_OUTBOX_DIR: /outbox
     volumes:
       # agy's login and conversations live here.
       - agy-runner-home:/home/agy
       # The only place agy is meant to work in.
       - agy-work:/work
+      - agy-inbox:/inbox:ro
+      - agy-outbox:/outbox
       # What agy may do. Read-only, so a run cannot widen its own permissions.
       - ${HOME}/.config/agy-bridge/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
     networks: [relay, runner-egress]
@@ -97,3 +111,5 @@ volumes:
   agy-bridge-state: {}
   agy-runner-home: {}
   agy-work: {}
+  agy-inbox: {}
+  agy-outbox: {}

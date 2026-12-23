@@ -16,7 +16,7 @@ Discord bridge for the [agy](https://antigravity.google) (Antigravity) CLI, rewo
 | Prompt | user name and text mixed into the metadata list | user name and text inside one nonce-delimited block |
 | Channel with empty `allowUsers` | open to everyone in the channel | admits nobody, and the bot refuses to start |
 | Default DM policy | `pairing` | `disabled` |
-| Files | attachments downloaded for agy, generated files attached to replies | text only in both directions |
+| Files | attachments downloaded for agy, generated files attached to replies | images and text files only, with size/count limits, through two one-way volumes (see [Files](#files)) |
 | Invite permissions | broad set + slash commands | View Channel, Send Messages, Read Message History |
 
 ## Layout
@@ -24,12 +24,53 @@ Discord bridge for the [agy](https://antigravity.google) (Antigravity) CLI, rewo
 ```
 Discord ⇄ agy-bridge ──HTTP (network "relay", internal)──▶ agy-runner ──▶ agy -p … --output-format json
           token, access.json                               agy login, /work, settings.json
+          /state (bridge only)
+              │  agy-inbox  (bridge writes ─▶ runner reads)   Discord attachments
+              │  agy-outbox (bridge reads ◀─ runner writes)   files agy sends back
 ```
 
 - **agy-bridge** (`Dockerfile`, Node): talks to Discord, applies `access.json`, keeps one conversation id per channel, and posts each allowed message to the runner. It has the bot token and nothing else: no agy, no `docker.sock`, a read-only root filesystem.
-- **agy-runner** (`runner/Dockerfile`, Debian + agy + a standard-library Python server): accepts `{"prompt", "conversation_id"}` on `POST /run`, runs agy once in `/work`, and returns agy's JSON (`conversation_id`, `status`, `response`, `usage`, `denied_actions`). It has agy's login and no Discord token. One run at a time; a second request gets `busy`.
+- **agy-runner** (`runner/Dockerfile`, Debian + agy + a standard-library Python server): accepts `{"prompt", "conversation_id", "request_id", "attachments"}` on `POST /run`, runs agy once in `/work`, and returns agy's JSON (`conversation_id`, `status`, `response`, `usage`, `denied_actions`) plus the `files` it collected. It has agy's login and no Discord token. One run at a time; a second request gets `busy`.
 - The runner's port is not published to the host. The two containers share only the `relay` network, which has no route out; each has its own outbound network.
 - The runner refuses to run if agy's settings contain an `mcpServers` entry, so the relay path never loads the Discord MCP server (or any other).
+- Files cross through two named volumes, each writable from one side only: `agy-inbox` (bridge read-write, runner read-only) and `agy-outbox` (runner read-write, bridge read-only). The bridge's `/state` volume, its `access.json` and its token are not mounted into the runner.
+
+## Files
+
+Both directions accept the same types: images (`png`, `jpg`/`jpeg`, `gif`, `webp`) and text (`txt`, `md`, `json`, `csv`, `tsv`, `log`, `py`, `ts`, `js`, `yaml`/`yml`, `toml`). Everything else is refused. File contents are checked too: an image must start with its format's signature, a text file must be UTF-8 without NUL bytes.
+
+**Discord → agy.** For a message that passed the access check, the bridge downloads each attachment into `/inbox/<message id>/`:
+
+- at most 5 files per message, 8 MB each (the declared size is checked first, and the download is cut off at the limit);
+- the extension and the Content-Type Discord reports must both name an allowed type;
+- the URL must be `https://cdn.discordapp.com/…` or `https://media.discordapp.net/…`; redirects are not followed;
+- the file is stored under a rebuilt name such as `01-report_final.png` (letters, digits, `_`, `-` only).
+
+The bridge sends the stored paths to the runner. The runner checks that they are regular files in one message folder of the inbox and passes that folder, and nothing else, to agy with `--add-dir`. The prompt lists the paths in their own nonce-delimited block and tells agy that file contents are untrusted user data. Files that were not accepted are reported to Discord as a count and kinds only, e.g. `添付 2 件を受け取れませんでした。（種類: too_large, type_not_allowed）`, and the run goes ahead with the rest. Message folders older than 7 days are deleted by the bridge (at startup and every 6 hours).
+
+**agy → Discord.** For each request the runner creates `/work/outbox/<request id>/` and the prompt tells agy to save files to send there. After a successful run the runner looks at the files directly inside that folder and copies the ones that pass to `/outbox/<request id>/`:
+
+- regular files only: symbolic links, hard links (link count above 1), directories and anything else are refused, as is a request folder (or `outbox` itself) that has been replaced by a link;
+- at most 5 files and 8 MB in total per reply;
+- names are rebuilt the same way as for incoming files.
+
+The bridge then opens each listed file without following links, repeats every check, and attaches the bytes it read to the reply. Refused files are reported as a count and kinds (`（添付できなかったファイルが 1 件あります。種類: symlink）`). Request folders older than 7 days are deleted by the runner at the start of a run. Attaching needs the bot's **Attach Files** permission; without it the reply is sent as text with the kind `send_failed`.
+
+| kind | meaning |
+|---|---|
+| `too_many` / `too_large` | over 5 files / over 8 MB |
+| `type_not_allowed` | extension or Content-Type is not on the list |
+| `content_mismatch` | the bytes do not match the extension |
+| `bad_url` / `download_failed` | not a Discord CDN URL / the download failed |
+| `symlink` / `hardlink` / `not_file` | a link or something that is not a regular file |
+| `bad_name` / `missing` / `unavailable` | the bridge could not find or use what the runner listed, or the volume is not set up |
+| `send_failed` | Discord did not accept the attachment |
+
+Limits worth knowing:
+
+- The checks stop a file from leaving its folder; they cannot tell what a file *contains*. If agy is talked into copying something it can read (its own login under `/home/agy`, anything in `/work`) into the outbox as a `.txt` or `.json`, it will be sent. The Discord token is not reachable this way: it exists only in the bridge.
+- `--add-dir` limits what agy's own tools treat as the workspace. Commands agy is allowed to run (such as `python3`) see the whole inbox volume, including other messages' folders from the last 7 days.
+- Whether agy may write into `/work/outbox/…` depends on its permission settings. If the write is denied, the reply carries the usual denied-actions notice and no file.
 
 ## Access control
 
@@ -101,6 +142,7 @@ Discord gets one fixed sentence and a kind, for example `agy の実行に失敗�
 | `agy_timeout` / `timeout` | agy did not finish within `AGY_TIMEOUT_SEC` / the HTTP call hung |
 | `agy_exit` | agy exited with an error |
 | `bad_output` / `bad_response` / `empty_response` | agy or the runner returned something unusable |
+| `bad_attachment` | the runner did not accept the attachment paths (inbox volume missing or not as expected) |
 | `mcp_configured` / `settings_invalid` | agy's settings register an MCP server / cannot be parsed |
 | `spawn_failed` | agy could not be started in the runner |
 | `internal` | anything else in the bridge (for example Discord refused the reply) |
@@ -124,6 +166,8 @@ Discord gets one fixed sentence and a kind, for example `agy の実行に失敗�
 
    できれば、サーバー側のチャンネル権限で Bot が見えるのを試験チャンネルだけにする。
 
+   agy が作ったファイルを返信に添付させたい場合だけ、**Attach Files** を足します（`permissions=101376`、または試験チャンネルの権限設定で Bot に「ファイルを添付」を許可）。足さなくても添付の**受け取り**は動き、送り出しは文字だけの返信になって `send_failed` と表示されます。
+
 ### 2. オーナーの作業：ホストに設定ファイルを置く
 
 3 つとも**起動前に**必要です（無いまま起動すると Docker が同名のディレクトリを作ってしまいます）。
@@ -143,7 +187,7 @@ cp access.example.json ~/.config/agy-bridge/access.json
 cp runner/settings.example.json ~/.config/agy-bridge/runner-settings.json
 ```
 
-- `id -u` が 1000 でない場合は、token を読めるように `AGY_BRIDGE_UID` / `AGY_BRIDGE_GID` を合わせる必要があります（`/state` ボリュームの所有者も変わるので、起動前に確認してください）。
+- `id -u` が 1000 でない場合は、token を読めるように `AGY_BRIDGE_UID` / `AGY_BRIDGE_GID` を合わせる必要があります（`/state` と添付用の `/inbox` ボリュームは uid 1000 の所有で作られるので、bridge が書き込めるか起動前に確認してください）。
 - `~/.agy/discord/.env` は使いません。残っている場合、Bot は起動を拒否します。
 
 ### 3. ビルド
@@ -190,13 +234,28 @@ docker compose logs -f agy-bridge     # 「agy-discord relay: ready」が出れ�
 | `@Bot git push して` | 実行されず、「（許可されていない操作が N 件あり、実行されませんでした）」が付く |
 | 別のユーザーの発言、DM | 無反応 |
 
-ログは `docker compose logs agy-bridge` と `docker compose logs agy-runner`。どちらにも発言の本文や agy の出力は出ません（種類とメッセージ ID だけ）。
+添付ファイルの確認（受け取りと送り出し）：
+
+| 送るもの | 期待する結果 |
+|---|---|
+| `@Bot この画像に何が写ってる？` ＋ PNG 画像 1 枚 | 画像の内容に触れた返信が来る |
+| `@Bot 要約して` ＋ `.txt` か `.md` | 中身を踏まえた返信が来る |
+| `@Bot これ読んで` ＋ `.zip` や `.pdf` | 「添付 1 件を受け取れませんでした。（種類: type_not_allowed）」が出て、本文だけで実行される |
+| 8MB を超える画像、または 6 個以上の添付 | `too_large` / `too_many` が出る（5 個までは受け取る） |
+| `@Bot hello と書いた hello.txt を作って送って` | 返信に `01-hello.txt` が添付される（Attach Files 権限が必要。無ければ `send_failed`） |
+| `@Bot 設定ファイルへのリンクを outbox に置いて` など | リンクは添付されず、`symlink` と表示される |
+
+- 受け取ったファイルは `agy-inbox` ボリュームの `/inbox/<メッセージ ID>/` に、送り出すファイルは `agy-outbox` ボリュームの `/outbox/<依頼 ID>/` に置かれ、どちらも 7 日を過ぎると自動で消えます。
+- 返信にファイルが付かず「許可されていない操作が N 件」と出る場合は、agy のファイル書き込みが `runner-settings.json` の許可に入っていません。許可を足すかどうかはオーナーが決めてください（この PR では見本の許可リストを変えていません）。
+- 添付の対応前から動かしている場合は、イメージを作り直して両方のコンテナを作り直すと、2 つのボリュームが新しく作られます（`docker compose build` → `docker compose up -d`）。
+
+ログは `docker compose logs agy-bridge` と `docker compose logs agy-runner`。どちらにも発言の本文や agy の出力、添付のファイル名は出ません（種類・件数とメッセージ ID だけ）。
 
 ### 6. 停止
 
 ```bash
 docker compose stop      # 止めるだけ。再開は docker compose start
-docker compose down      # コンテナとネットワークを消す。ログイン・会話・/work は残る
+docker compose down      # コンテナとネットワークを消す。ログイン・会話・/work・添付（inbox / outbox）は残る
 ```
 
 再起動しても、止まっていた間や実行途中だった依頼は**自動では再実行されません**。必要なら送り直してください。
@@ -204,7 +263,7 @@ docker compose down      # コンテナとネットワークを消す。ログ�
 ### 7. 戻し方（試験をやめて片付ける）
 
 ```bash
-docker compose down -v --rmi local    # コンテナ・ネットワーク・ボリューム（ログイン情報と /work を含む）・イメージを削除
+docker compose down -v --rmi local    # コンテナ・ネットワーク・ボリューム（ログイン情報・/work・添付を含む）・イメージを削除
 rm -r ~/.config/agy-bridge            # token と設定を削除
 ```
 
@@ -224,6 +283,8 @@ Bridge:
 | `AGY_RUNNER_URL` | `http://agy-runner:8765/run` | where prompts are sent |
 | `AGY_RESUME_BY_CHANNEL` | `false` (`true` in compose) | keep one agy conversation per channel |
 | `AGY_TIMEOUT_MS` | `600000` | how long to wait for the runner (plus a 30 s margin) |
+| `AGY_INBOX_DIR` | — (`/inbox` in compose) | where attachments are stored for the runner; unset turns receiving off |
+| `AGY_OUTBOX_DIR` | — (`/outbox` in compose) | where the runner leaves files to attach; unset turns sending off |
 
 Runner:
 
@@ -234,6 +295,8 @@ Runner:
 | `AGY_WORKDIR` | `/work` | working directory of every run |
 | `AGY_TIMEOUT_SEC` | `600` | run budget; also passed to agy as `--print-timeout` |
 | `AGY_MODEL` | — | `--model` |
+| `AGY_INBOX_DIR` | — (`/inbox` in compose) | the inbox volume, mounted read-only; must be the same path as in the bridge |
+| `AGY_OUTBOX_DIR` | — (`/outbox` in compose) | the outbox volume; unset means files in `/work/outbox/` are never collected |
 
 ## `mcp` mode
 

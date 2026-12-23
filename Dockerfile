@@ -16,7 +16,9 @@ COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
 # /state is a named volume (queue, per-channel conversation ids). It takes its
-# ownership from this directory the first time the volume is used.
-RUN mkdir -p /state /config && chown node:node /state
+# ownership from this directory the first time the volume is used. /inbox and
+# /outbox are the two volumes shared with agy-runner (attachments in, files
+# out); both images create them owned by uid 1000.
+RUN mkdir -p /state /config /inbox /outbox && chown node:node /state /inbox /outbox
 USER node
 CMD ["node", "dist/cli.js", "bot"]
