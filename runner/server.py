@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """agy-runner: a tiny HTTP front for one headless agy run at a time.
 
-POST /run  {"prompt": str, "conversation_id": str?}
-  -> 200 {"ok": true, "result": {conversation_id, status, response, usage, denied_actions}}
+POST /run  {"prompt": str, "conversation_id": str?, "request_id": str?, "attachments": [path]?}
+  -> 200 {"ok": true, "result": {conversation_id, status, response, usage, denied_actions,
+                                 files, files_rejected}}
   -> 4xx/5xx {"ok": false, "error": "<kind>"}
 GET /healthz -> 200 {"ok": true}
 
@@ -13,6 +14,11 @@ Design rules:
 - Nothing from agy's stdout/stderr is logged or returned on failure. Callers
   and logs see the failure kind only.
 - If an MCP server is configured for agy, the run is refused.
+- Attachments from the bridge are paths inside the read-only inbox volume;
+  only the one message folder they live in is added to agy's workspace.
+- Files agy wants to send back must be regular files directly inside
+  <workdir>/outbox/<request_id>/. They are checked (no links, type, size,
+  count) and the accepted ones copied to the outbox volume the bridge reads.
 - Standard library only.
 """
 
@@ -20,8 +26,10 @@ import json
 import os
 import re
 import select
+import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -36,6 +44,15 @@ POLL_SEC = 0.2
 CONVERSATION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 RESULT_KEYS = ("conversation_id", "status", "response", "usage", "denied_actions")
+REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SAFE_DIR_NAME = REQUEST_ID
+SAFE_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[a-z0-9]{1,8}$")
+MAX_FILES = 5
+MAX_OUTBOUND_TOTAL_BYTES = 8 * 1024 * 1024
+OUTBOX_MAX_AGE_SEC = 7 * 24 * 60 * 60
+OUTBOX_STAGING = "outbox"
+IMAGE_EXTENSIONS = ("png", "jpg", "jpeg", "gif", "webp")
+TEXT_EXTENSIONS = ("txt", "md", "json", "csv", "tsv", "log", "py", "ts", "js", "yaml", "yml", "toml")
 # Flags that would approve tool calls without asking. Never built by this
 # file; checked anyway so a future edit cannot add one silently.
 FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--yolo", "--approval-mode")
@@ -52,6 +69,10 @@ class Config:
         self.timeout_sec = max(1, int(env.get("AGY_TIMEOUT_SEC", "600")))
         self.model = (env.get("AGY_MODEL") or "").strip() or None
         self.home = home
+        # Shared with the bridge. Inbox: read-only here. Outbox: written here,
+        # read-only for the bridge. Unset turns that direction off.
+        self.inbox_dir = (env.get("AGY_INBOX_DIR") or "").strip().rstrip("/") or None
+        self.outbox_dir = (env.get("AGY_OUTBOX_DIR") or "").strip().rstrip("/") or None
         base = os.path.join(home, ".gemini")
         self.settings_files = [
             os.path.join(base, "settings.json"),
@@ -67,7 +88,7 @@ def log(line):
     sys.stderr.flush()
 
 
-def build_args(config, prompt, conversation_id=None):
+def build_args(config, prompt, conversation_id=None, add_dir=None):
     """The complete agy command line. The prompt is the value of -p, last."""
     args = [
         config.command,
@@ -80,6 +101,8 @@ def build_args(config, prompt, conversation_id=None):
         args += ["--model", config.model]
     if conversation_id:
         args += ["--conversation", conversation_id]
+    if add_dir:
+        args += ["--add-dir", add_dir]
     for arg in args:
         if any(arg.startswith(flag) for flag in FORBIDDEN_FLAGS):
             raise ValueError("refusing auto-approve flag")
@@ -115,11 +138,11 @@ def settings_problem(config):
 
 
 def parse_request(raw):
-    """Returns (prompt, conversation_id) or raises ValueError."""
+    """Returns (prompt, conversation_id, request_id, attachments) or raises ValueError."""
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("body")
-    unknown = set(data) - {"prompt", "conversation_id"}
+    unknown = set(data) - {"prompt", "conversation_id", "request_id", "attachments"}
     if unknown:
         raise ValueError("unknown field")
     prompt = data.get("prompt")
@@ -131,7 +154,243 @@ def parse_request(raw):
     if conversation_id is not None:
         if not isinstance(conversation_id, str) or not CONVERSATION_ID.match(conversation_id):
             raise ValueError("conversation_id")
-    return prompt, conversation_id
+    request_id = data.get("request_id")
+    if request_id is not None:
+        if not isinstance(request_id, str) or not REQUEST_ID.match(request_id):
+            raise ValueError("request_id")
+    attachments = data.get("attachments")
+    if attachments is None:
+        attachments = []
+    if not isinstance(attachments, list) or len(attachments) > MAX_FILES:
+        raise ValueError("attachments")
+    if not all(isinstance(path, str) for path in attachments):
+        raise ValueError("attachments")
+    return prompt, conversation_id, request_id, attachments
+
+
+def attachment_dir(config, paths):
+    """The one inbox folder holding every given path, or None without paths.
+
+    Each path must be <inbox>/<folder>/<file> with bridge-made names, and be a
+    regular file in a real directory. Anything else raises ValueError.
+    """
+    if not paths:
+        return None
+    if not config.inbox_dir or len(paths) > MAX_FILES:
+        raise ValueError("attachments")
+    prefix = config.inbox_dir + "/"
+    folders = set()
+    for path in paths:
+        if not path.startswith(prefix):
+            raise ValueError("outside inbox")
+        parts = path[len(prefix):].split("/")
+        if len(parts) != 2 or not SAFE_DIR_NAME.match(parts[0]) or not SAFE_FILE_NAME.match(parts[1]):
+            raise ValueError("path shape")
+        folders.add(parts[0])
+    if len(folders) != 1:
+        raise ValueError("more than one folder")
+    folder = os.path.join(config.inbox_dir, folders.pop())
+    try:
+        if not stat.S_ISDIR(os.lstat(folder).st_mode):
+            raise ValueError("folder")
+        for path in paths:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                raise ValueError("file")
+    except OSError:
+        raise ValueError("missing")
+    return folder
+
+
+def extension_of(name):
+    dot = name.rfind(".")
+    return "" if dot <= 0 else name[dot + 1:].lower()
+
+
+def content_matches(name, data):
+    """The bytes must look like what the extension claims."""
+    ext = extension_of(name)
+    if ext == "png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if ext in ("jpg", "jpeg"):
+        return data.startswith(b"\xff\xd8\xff")
+    if ext == "gif":
+        return data.startswith((b"GIF87a", b"GIF89a"))
+    if ext == "webp":
+        return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    if ext in TEXT_EXTENSIONS:
+        if b"\x00" in data:
+            return False
+        try:
+            data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        return True
+    return False
+
+
+def safe_file_name(index, name):
+    """'report (final).PNG' -> '01-report_final.png'; always SAFE_FILE_NAME."""
+    ext = re.sub(r"[^a-z0-9]", "", extension_of(name))[:8] or "bin"
+    dot = name.rfind(".")
+    base = name[:dot] if dot > 0 else name
+    base = re.sub(r"[^A-Za-z0-9_-]+", "_", base).strip("_")[:40]
+    return "%02d-%s.%s" % (index, base or "file", ext)
+
+
+def open_dir_nofollow(root, parts):
+    """Open root/parts... refusing a symlink at every step below root."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in parts:
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def prepare_outbox(config, request_id):
+    """Make <workdir>/outbox/<request_id>/ for agy to put files in."""
+    if not request_id or not config.outbox_dir:
+        return False
+    staging = os.path.join(config.workdir, OUTBOX_STAGING)
+    try:
+        for path in (staging, os.path.join(staging, request_id)):
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                return False
+    except OSError:
+        return False
+    return True
+
+
+def prune_old(root, max_age_sec=OUTBOX_MAX_AGE_SEC, now=None):
+    """Remove request folders under root that are older than the limit."""
+    cutoff = (time.time() if now is None else now) - max_age_sec
+    removed = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        if not REQUEST_ID.match(name):
+            continue
+        path = os.path.join(root, name)
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISDIR(info.st_mode) or info.st_mtime >= cutoff:
+                continue
+            shutil.rmtree(path)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def read_outbox_file(dir_fd, name, budget):
+    """Returns bytes, or the reason (a kind string) the file is refused."""
+    try:
+        info = os.lstat(name, dir_fd=dir_fd)
+    except OSError:
+        return "missing"
+    if stat.S_ISLNK(info.st_mode):
+        return "symlink"
+    if not stat.S_ISREG(info.st_mode):
+        return "not_file"
+    ext = extension_of(name)
+    if ext not in IMAGE_EXTENSIONS and ext not in TEXT_EXTENSIONS:
+        return "type_not_allowed"
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return "symlink"
+    try:
+        # Judge the file that was actually opened, not the name.
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return "not_file"
+        if info.st_nlink > 1:
+            return "hardlink"
+        if info.st_size > budget:
+            return "too_large"
+        chunks, total = [], 0
+        while total <= info.st_size:
+            chunk = os.read(fd, min(65536, info.st_size + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > info.st_size:
+            return "too_large"  # grew while being read
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if not content_matches(name, data):
+        return "content_mismatch"
+    return data
+
+
+def collect_outbox(config, request_id):
+    """Check agy's outbox folder for this request and copy what passes.
+
+    Returns (files, rejected): files is [{"name", "size"}] as written to
+    <outbox_dir>/<request_id>/, rejected is a list of kind strings.
+    """
+    files, rejected = [], []
+    try:
+        src = open_dir_nofollow(config.workdir, (OUTBOX_STAGING, request_id))
+    except FileNotFoundError:
+        return files, rejected
+    except OSError:
+        # The folder (or "outbox" itself) was swapped for a link or a file.
+        return files, ["symlink"]
+    try:
+        names = sorted(os.listdir(src))
+        if not names:
+            return files, rejected
+        try:
+            os.mkdir(os.path.join(config.outbox_dir, request_id), 0o755)
+        except FileExistsError:
+            pass
+        try:
+            dest_fd = open_dir_nofollow(config.outbox_dir, (request_id,))
+        except OSError:
+            return files, ["unavailable"] * len(names)
+        try:
+            total = 0
+            for name in names:
+                if len(files) >= MAX_FILES:
+                    rejected.append("too_many")
+                    continue
+                data = read_outbox_file(src, name, MAX_OUTBOUND_TOTAL_BYTES - total)
+                if isinstance(data, str):
+                    rejected.append(data)
+                    continue
+                safe = safe_file_name(len(files) + 1, name)
+                try:
+                    out = os.open(
+                        safe,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o644,
+                        dir_fd=dest_fd,
+                    )
+                except OSError:
+                    rejected.append("unavailable")
+                    continue
+                with os.fdopen(out, "wb") as handle:
+                    handle.write(data)
+                total += len(data)
+                files.append({"name": safe, "size": len(data)})
+        finally:
+            os.close(dest_fd)
+    finally:
+        os.close(src)
+    return files, rejected
 
 
 def parse_agy_output(stdout):
@@ -187,14 +446,23 @@ def drain(stream, limit, sink):
     stream.close()
 
 
-def run_agy(config, prompt, conversation_id, connection=None):
+def run_agy(config, prompt, conversation_id, connection=None, request_id=None, attachments=None):
     """Run agy once. Returns (http_status, body_dict, log_fields)."""
     problem = settings_problem(config)
     if problem:
         return 503, {"ok": False, "error": problem}, {}
+    try:
+        add_dir = attachment_dir(config, attachments or [])
+    except ValueError:
+        return 400, {"ok": False, "error": "bad_attachment"}, {}
+
+    if config.outbox_dir:
+        prune_old(os.path.join(config.workdir, OUTBOX_STAGING))
+        prune_old(config.outbox_dir)
+    collect = prepare_outbox(config, request_id)
 
     try:
-        args = build_args(config, prompt, conversation_id)
+        args = build_args(config, prompt, conversation_id, add_dir)
         proc = subprocess.Popen(
             args,
             cwd=config.workdir,
@@ -254,6 +522,18 @@ def run_agy(config, prompt, conversation_id, connection=None):
         return 502, {"ok": False, "error": "bad_output"}, fields
     denied = result.get("denied_actions")
     fields["denied"] = len(denied) if isinstance(denied, list) else 0
+    if request_id:
+        # Nothing agy printed can set these two keys: they are filled in here.
+        result["files"], result["files_rejected"] = [], []
+        if collect:
+            try:
+                result["files"], result["files_rejected"] = collect_outbox(config, request_id)
+            except OSError:
+                result["files_rejected"] = ["unavailable"]
+        fields["files_out"] = len(result["files"])
+        fields["files_refused"] = len(result["files_rejected"])
+    if attachments:
+        fields["files_in"] = len(attachments)
     return 200, {"ok": True, "result": result}, fields
 
 
@@ -299,7 +579,9 @@ def make_handler(config):
                 self.reply(400, {"ok": False, "error": "bad_request"})
                 return
             try:
-                prompt, conversation_id = parse_request(self.rfile.read(length))
+                prompt, conversation_id, request_id, attachments = parse_request(
+                    self.rfile.read(length)
+                )
             except (ValueError, UnicodeDecodeError):
                 self.reply(400, {"ok": False, "error": "bad_request"})
                 return
@@ -309,7 +591,9 @@ def make_handler(config):
                 return
             started = time.monotonic()
             try:
-                status, body, fields = run_agy(config, prompt, conversation_id, self.connection)
+                status, body, fields = run_agy(
+                    config, prompt, conversation_id, self.connection, request_id, attachments
+                )
             finally:
                 run_lock.release()
             extra = "".join(" %s=%s" % item for item in sorted(fields.items()))
