@@ -71,6 +71,8 @@ services:
     environment:
       AGY_WORKDIR: /work
       AGY_TIMEOUT_SEC: "600"
+      # Optional. Set AGY_MODEL in the shell or in .env; empty means agy's default.
+      AGY_MODEL: ${AGY_MODEL:-}
       # Same paths as in the bridge, so a path means the same file on both sides.
       AGY_INBOX_DIR: /inbox
       AGY_OUTBOX_DIR: /outbox

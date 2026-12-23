@@ -294,7 +294,7 @@ Runner:
 | `AGY_COMMAND` | `agy` | agy executable |
 | `AGY_WORKDIR` | `/work` | working directory of every run |
 | `AGY_TIMEOUT_SEC` | `600` | run budget; also passed to agy as `--print-timeout` |
-| `AGY_MODEL` | — | `--model` |
+| `AGY_MODEL` | — | `--model`; empty leaves agy's default. In compose, pass `AGY_MODEL` from the shell environment or `.env` |
 | `AGY_INBOX_DIR` | — (`/inbox` in compose) | the inbox volume, mounted read-only; must be the same path as in the bridge |
 | `AGY_OUTBOX_DIR` | — (`/outbox` in compose) | the outbox volume; unset means files in `/work/outbox/` are never collected |
 
