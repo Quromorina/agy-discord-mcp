@@ -108,21 +108,29 @@ Limits worth knowing:
   "permissions": {
     "allow": [
       "command(python3)", "command(ls)", "command(cat)", "command(mkdir)",
-      "command(fetch-page)", "command(gh-broker)",
-      "command(git status)", "command(git diff)", "command(git log)",
-      "command(git add)", "command(git commit)"
+      "command(fetch-page)", "command(gh-broker)"
     ],
     "deny": ["command(git push)", "command(sudo)"]
   }
 }
 ```
 
+There is no `command(git …)` entry. agy's command tool (headless mode) takes no working folder: every command starts in `/work`, and `cd` or a chained `cd … && git …` is refused by the permission check. `/work` is not a repository, so `git status`, `git add` or `git commit` had nothing to act on there, while an option such as `git diff --no-index --output=<file>` would write a file past the write rules. Work inside a clone goes through `gh-broker status` / `diff` / `commit` instead (see [GitHub](#github)). `command(git -C)` is not a substitute: `git -C <dir> -c alias.x='!sh' x` runs any command.
+
+Optional, and not in the example: to let agy edit files in the clones that `gh-broker clone` makes, add
+
+```json
+"write_file(/work/repos/)"
+```
+
+to `allow`. Written like this, with the trailing slash, the rule covers files under `/work/repos/` and nothing beside it (checked on a running agy; `write_file(/work/repos/**)` did not match anything). Without it agy can read a clone and ask for pull-request data, but its edits are denied.
+
 In headless mode agy does not stop to ask: an action that is not allowed is denied on the spot and listed in `denied_actions`. The bridge then appends a fixed notice with the count to the reply.
 
 Two limits worth knowing:
 
 - `command(python3)` lets agy run any Python, and Python can do what the other entries withhold (including network access). The container is the real boundary: `/work` and agy's own home are the only writable places, there are no git credentials, and the Discord token is in a different container. Remove `command(python3)` for a stricter trial.
-- The allow list is a word-prefix match per agy's documentation. How it treats chained commands such as `git status && git push` has not been tested here; the explicit `deny` entry is there for that reason.
+- The allow list is a word-prefix match per agy's documentation. Chained commands (`cd … && …`) were refused when tried on a running agy; the explicit `deny` entry for `git push` stays as a second line.
 
 ## Reading web pages
 
@@ -232,6 +240,9 @@ agy ──▶ gh-broker (in agy-runner, no token)
 | `gh-broker repos` | lists the allowed repositories and the branch prefix |
 | `gh-broker clone <owner/name>` / `fetch <owner/name>` | sends a git bundle of the repository (only what the copy lacks on `fetch`) |
 | `gh-broker branch <owner/name> <branch>` | local only: switch to the branch, creating it from the default branch |
+| `gh-broker status <owner/name>` | local only: the branch, and the changed and untracked files of that copy |
+| `gh-broker diff <owner/name> [<path>...]` | local only: what changed in that copy since its last commit (untracked files appear in `status` only) |
+| `gh-broker commit <owner/name> <message-file> <path>...` | local only: commits exactly the named files (changed, new or deleted) on the current branch, which must be under the branch prefix |
 | `gh-broker push <owner/name> <branch>` | checks the new commits, then pushes that one branch: new or fast-forward only |
 | `gh-broker pr-list` / `pr-view` / `pr-diff` / `issue-list` / `issue-view` | reads through the API |
 | `gh-broker pr-create <owner/name> <branch> <title> <body-file> [<base>]` | opens a pull request, always `draft: true` |
@@ -240,7 +251,26 @@ agy ──▶ gh-broker (in agy-runner, no token)
 
 There is no command, and no request on the socket, for anything else: no merge, no closing or marking ready, no branch or tag deletion, no tags, no releases, no settings, no free API path, URL or git argument.
 
-Commits are made with the existing `git add` / `git commit` inside the working copy. `git push` stays denied, and would fail anyway: the runner has no credentials.
+`git push` stays denied, and would fail anyway: the runner has no credentials.
+
+### Working in a clone
+
+agy edits files under `/work/repos/<owner>/<name>` with its own file tools (see the optional `write_file(/work/repos/)` rule in [What agy may do](#what-agy-may-do)) and then uses `status`, `diff` and `commit`, because it cannot start `git` inside that folder itself. A typical round: `clone` → `branch` → edit → `status` → `diff` → `commit` → `push` → `pr-create`.
+
+- **Paths** are relative to the copy and are taken as plain file names: no options (there are none), no wildcards, no pathspec magic such as `:(top)`. A path that is absolute, contains `..`, an empty or `.` part, a control character or a `.git` part is refused (`bad_path`), and so is one that leaves the copy, or enters `.git`, through a symbolic link (`path_outside_copy`). A link that stays inside the copy is committed as a link. The copy itself must be a real folder at `repos/<owner>/<name>` with its own `.git` folder (`bad_working_copy` otherwise).
+- **`commit` takes only what is named.** Each path must be a file — a folder is refused (`path_is_a_folder`), so there is no "everything" form — and may be changed, new or deleted. Anything else that is modified or staged stays out of the commit. The message comes from a UTF-8 file inside `/work` (64 KB at most), like a pull-request body.
+- **Branch**: `commit` asks the broker for `branch_prefix` and refuses (`branch_not_allowed`) unless the current branch is strictly under it; a detached HEAD or `main` is refused. So it needs the broker to be running (`github_off` otherwise). This keeps agy from piling commits where they could never be pushed; it is not the boundary. The boundary is the broker's check on `push`, which is unchanged.
+- **Author**: `agy <agy@noreply.invalid>` for both author and committer. `.invalid` is a reserved name, so the address belongs to no one and GitHub links the commits to no account. Set `AGY_GIT_AUTHOR_NAME` / `AGY_GIT_AUTHOR_EMAIL` (shell or `.env`, read by `compose.yml`) to change it, for example to an account's `…@users.noreply.github.com` address; a value with unexpected characters falls back to the default.
+- **Output**: file names and file contents may come from anywhere (a clone, a web page agy saved), so `status` and `diff` print them between the same `<<<EXTERNAL-CONTENT …>>>` marker lines as text from GitHub, with control characters removed. A long diff is cut at 60,000 characters and says `truncated: yes`; name fewer paths to see the rest.
+
+**Nothing the working copy names is run.** agy can write every file under `/work/repos/`, including `.git/config`, `.git/hooks/`, `.git/info/attributes` and `.gitattributes`, and git will run commands that such files name: clean / smudge / process filters, `diff.external` and `textconv`, merge drivers, `core.fsmonitor`, `core.sshCommand`, a signing program, a remote helper used to fetch a missing object, aliases, and more. That would be a way around the allow list (`command(gh-broker)` becoming "any command"). Overriding known keys one by one cannot be complete, so `gh-broker` does not let git read the copy's configuration at all:
+
+- Every git call for a copy — the new `status` / `diff` / `commit` and the existing `clone` / `fetch` / `branch` / `push` — runs with `GIT_COMMON_DIR` set to a fresh private folder that holds a configuration written by `gh-broker`, links to the copy's `refs` and `packed-refs`, and nothing else. git takes its configuration, hooks and `info/attributes` from that folder; `HEAD`, the index and the objects stay the copy's own. The copy's `.git/config` is not opened. The folder is removed when the command ends.
+- The environment is built from scratch (fixed `PATH`, no system or user configuration, no `GIT_*` passed through from the caller), and `core.hooksPath=/dev/null`, `core.fsmonitor=false`, `protocol.allow=never` and a few more are also given on the command line, so they reach a git that git starts inside a nested repository. `status` and `diff` do not look into submodules.
+- `.gitattributes` can still name a filter or a diff driver, but with no configuration defining it, the name means nothing. Signing is off, the pager and editor are fixed, external diff and `textconv` are off.
+- Before this change `branch` (a checkout) and the other local calls read the copy's `.git/config` with only hooks and fsmonitor overridden, so a planted smudge filter would have run. That is closed by the same means.
+
+Side effects worth knowing: `remote.origin.*` is still written to the copy's `.git/config` for a reader's benefit but nothing uses it; branches are created without upstream tracking; branch reflogs are not kept.
 
 ### What the broker checks
 
@@ -262,6 +292,7 @@ The client in the runner is a convenience, not a boundary: agy can run `python3`
 - **Rates** (sliding window, kept across restarts): 10 pushes, 20 comments or reviews, 60 fetches and 300 reads per hour; 10 pull requests per day. Configurable in `limits`.
 - **The token** is read from the file for each request and handed to git through the process environment of the broker's own git child (`http.https://github.com/.extraheader`), never on a command line and never in a config file. Replies carry a fixed error word plus small details (a path, a rule name); nothing that git or GitHub printed is passed on, and a reply that would contain the token is replaced by `internal`. Only fine-grained tokens (`github_pat_…`) in a file with mode 600 are accepted.
 - **Record**: one line per request in `docker compose logs agy-github` and in `/state/audit.log` (rotated at 5 MB): operation, repository, branch or number, result, counts. No titles, bodies, file contents or token. The record and the rate counters are what bounds agy, so the broker does not start when it cannot write them (the log names the folder), and refuses push, PR and comment requests with `state_unavailable` if writing stops working later; reading goes on.
+- **Local commands are not part of this list.** `status`, `diff`, `commit` and `branch` never reach the broker (apart from `commit` asking for the branch prefix); what they produce is only ever seen by the broker as the commits of a `push`, checked as above.
 - **Reading**: text from GitHub (descriptions, comments, diffs) is printed between `<<<EXTERNAL-CONTENT …>>>` marker lines with a random value, as `fetch-page` does.
 
 ### Off by default
@@ -320,6 +351,8 @@ The client in the runner is a convenience, not a boundary: agy can run `python3`
 | `bad_request` / `bad_text` / `unknown_operation` / `bad_bundle` | the request itself is malformed |
 | `draft_not_supported` | GitHub does not offer draft pull requests for this repository |
 | `remote_failed` / `github_unreachable` / `github_error` / `github_rejected` | git or the API could not complete the call |
+| `bad_path` / `path_outside_copy` / `path_is_a_folder` / `bad_message_file` | local (`diff`, `commit`): a path or the message file is not acceptable |
+| `nothing_to_commit` / `bad_working_copy` / `git_failed` | local: the named files have no change / the copy is not a plain folder where its name says / git stopped at the named `step` |
 
 ## Relay commands
 
@@ -562,6 +595,12 @@ cp github-broker/config.example.json ~/.config/agy-bridge/github/config.json
 "command(gh-broker)",
 ```
 
+任意の設定（どちらもオーナーが決めてください）：
+
+- **clone の中のファイルを agy に編集させる**なら、`allow` に `"write_file(/work/repos/)"` を足します。末尾のスラッシュまで含めたこの形で、`/work/repos/` の中だけに書けるようになります（実機で確認。`/work/repos/**` という書き方は効きませんでした）。足さない場合、agy は clone を読めますが、書き込みは「許可されていない操作」になります。
+- **`command(git status)` `command(git diff)` `command(git log)` `command(git add)` `command(git commit)` は消してかまいません**（見本からは外しました）。agy のコマンドは常に `/work` で動き、`cd` や `&&` でつないだ形は拒否されるので、clone の中では使えません。代わりに `gh-broker status` / `diff` / `commit` を使います。`command(git -C)` を足すのは避けてください（`git -C 場所 -c alias.x='!sh' x` の形で任意のコマンドを動かせます）。
+- **コミットの作者名**は既定で `agy <agy@noreply.invalid>` です。変えるときは、`docker compose` を実行するシェルか `.env` に `AGY_GIT_AUTHOR_NAME` と `AGY_GIT_AUTHOR_EMAIL` を置きます（`agy-runner` の作り直しで反映）。
+
 #### 4. 反映
 
 runner のイメージに `gh-broker` を入れ、ソケット用のボリュームをつなぐので、`agy-runner` が作り直されます。agy のログイン・会話・`/work`・添付はボリュームに残ります。
@@ -587,7 +626,8 @@ docker compose --profile github logs agy-github   # 「listening on /run/agy-git
 | `docker compose --profile github exec agy-github tail /state/audit.log` | 操作の記録（操作名・リポジトリ・結果）が出る。本文や token は出ない |
 
 - agy は `gh-broker` という命令があることを自分からは知りません。依頼文で「`gh-broker` を使って」と伝えるか、最初に `gh-broker`（引数なし）を実行させて使い方を読ませてください。
-- コミットは今までどおり `git add` / `git commit` を `/work/repos/所有者/名前` の中で行います。agy がその場所でこれらを実行できるか、PR の本文ファイルを書けるかは、agy の許可設定しだいです（未確認）。
+- clone の中での確認とコミットは `gh-broker status 所有者/名前` → `gh-broker diff 所有者/名前` → `gh-broker commit 所有者/名前 メッセージのファイル 変えたファイル...` で行います（ファイルは 1 つずつ名前で指定。フォルダや「全部」は指定できません）。agy は `/work/repos/所有者/名前` の中で `git` を直接実行できないためです。ファイルの編集と、コミットメッセージ・PR 本文のファイルを書けるかどうかは、agy の許可設定しだいです（上の `write_file(/work/repos/)`）。
+- `gh-broker commit` は、現在のブランチが `branch_prefix` の下にあるときだけ動きます（`main` の上では `branch_not_allowed`）。先に `gh-broker branch 所有者/名前 agy/名前` でブランチを作らせてください。
 - 無料プランの非公開リポジトリでは Draft PR が使えない場合があります。その場合は `draft_not_supported` と返り、通常の PR には**切り替えません**。どうするかはオーナーが決めてください。
 
 #### 5. 止め方
@@ -664,6 +704,7 @@ Runner:
 | `AGY_MODEL` | — | `--model`; empty leaves agy's default. In compose, pass `AGY_MODEL` from the shell environment or `.env` |
 | `AGY_INBOX_DIR` | — (`/inbox` in compose) | the inbox volume, mounted read-only; must be the same path as in the bridge |
 | `AGY_OUTBOX_DIR` | — (`/outbox` in compose) | the outbox volume; unset means files in `/work/outbox/` are never collected |
+| `AGY_GIT_AUTHOR_NAME` / `AGY_GIT_AUTHOR_EMAIL` | `agy` / `agy@noreply.invalid` | author and committer of `gh-broker commit`; the only variables the runner passes on to agy besides its fixed minimal set. In compose, pass them from the shell environment or `.env` |
 
 GitHub broker (optional, profile `github`):
 
