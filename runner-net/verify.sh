@@ -99,6 +99,12 @@ net_caps=$(compose exec -T agy-runner-net sh -c 'grep CapEff /proc/1/status' | a
 echo "      (agy-runner-net capabilities: $net_caps)"
 
 echo "== blocked destinations"
+# The probe itself must work from the runner, or "refused" below means nothing.
+if from_runner 127.0.0.1 8765 && from_runner example.com 443; then
+  pass "the probe connects from the runner to its own port and to a public site"
+else
+  fail "the probe does not work from the runner, so the checks below prove nothing"
+fi
 docker run -d --name "$TARGET" --network "${PROJECT}_runner-egress" --entrypoint python3 agy-runner:verify \
   -m http.server 8080 >/dev/null
 target_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$TARGET")
@@ -175,4 +181,10 @@ fi
 
 echo
 echo "failures: $failures, skipped: $skips"
+# VERIFY_STRICT=1 (set in CI): a skipped check counts as a failure, so a green
+# run means every "blocked" check was really decided by the rules.
+if [ "${VERIFY_STRICT:-}" = "1" ] && [ "$skips" -gt 0 ]; then
+  echo "strict mode: skipped checks are not accepted"
+  exit 1
+fi
 [ "$failures" -eq 0 ]

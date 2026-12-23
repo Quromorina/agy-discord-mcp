@@ -31,7 +31,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config --quiet
-      - run: bash runner-net/verify.sh
+      # Strict: a check that had to be skipped fails the job.
+      - run: VERIFY_STRICT=1 bash runner-net/verify.sh
 
   test-windows:
     runs-on: windows-latest
