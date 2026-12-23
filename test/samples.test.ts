@@ -6,7 +6,7 @@ import { assertStartableAccess } from '../src/state.js'
 import type { GroupPolicy } from '../src/types.js'
 
 const root = fileURLToPath(new URL('..', import.meta.url))
-const read = (...parts: string[]) => readFileSync(join(root, ...parts), 'utf8')
+const read = (...parts: string[]) => readFileSync(join(root, ...parts), 'utf8').replace(/\r\n/g, '\n')
 
 describe('access.example.json', () => {
   const access = JSON.parse(read('access.example.json')) as {
