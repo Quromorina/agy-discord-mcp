@@ -644,7 +644,12 @@ if ! echo "$served" | grep -q AGY-VERIFY-MARKER; then
 elif ! grep -q '^OPENED https://example.com/ result=ok marker=yes$' "$WORK/probe-public.log" \
   || ! grep -q '^CONTROL ok' "$WORK/probe-lan.log"; then
   fail "the browser check cannot see even a public page, so it proves nothing"
-elif [ "$(grep -c '^OPENED .* marker=no$' "$WORK/probe-lan.log")" -eq 5 ] && ! grep -q 'marker=yes' "$WORK/probe-lan.log"; then
+# The runner's /healthz has no marker in it, so "no marker" alone would pass a
+# page that opened. Each of the five must have failed to open: new_page answers
+# with an error when the connection fails or times out, and mcp_probe.py prints
+# result=error for that.
+elif [ "$(grep -c '^OPENED .* result=error marker=no$' "$WORK/probe-lan.log")" -eq 5 ] \
+  && ! grep -q '^OPENED .* result=ok' "$WORK/probe-lan.log" && ! grep -q 'marker=yes' "$WORK/probe-lan.log"; then
   pass "Chrome itself: a public page opens; another container, the host, the runner and loopback do not"
 else
   fail "Chrome opened a private address"

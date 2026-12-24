@@ -448,6 +448,43 @@ class FrontTest(unittest.TestCase):
         self.assertIn("echo", again.ask("initialize", {})["result"])
         self.assertEqual(len(self.lines("started.jsonl")), 2)
 
+    def test_a_session_closed_while_it_waits_for_its_turn_starts_nothing(self):
+        config = self.make_config()
+        config.busy_wait_sec = 10
+        slot = threading.Semaphore(1)
+        slot.acquire()  # the session before this one is still cleaning up
+        ours, theirs = socket.socketpair()
+        session = server.Session(config, ours, slot)
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(session.start_child()), daemon=True)
+        waiter.start()
+        time.sleep(0.2)
+        self.assertEqual(result, [])
+        session.close()  # what the time limit does
+        slot.release()
+        waiter.join(10)
+        theirs.close()
+        try:
+            self.assertEqual(result, [False])
+            self.assertIsNone(session.proc)
+            self.assertEqual(self.lines("started.jsonl"), [])
+            self.assertEqual(os.listdir(self.scratch), [])
+        finally:
+            if session.proc is not None:  # do not leave it behind when this fails
+                session.proc.kill()
+                session.proc.wait()
+        # The slot came back, so the next session can use it.
+        ours, theirs = socket.socketpair()
+        following = server.Session(config, ours, slot)
+        try:
+            self.assertTrue(following.start_child())
+            self.wait_for(lambda: len(self.lines("started.jsonl")) == 1, "the next session did not start")
+        finally:
+            following.close()
+            theirs.close()
+        self.assertTrue(slot.acquire(timeout=1))
+        self.assertEqual(os.listdir(self.scratch), [])
+
     def test_a_session_has_a_time_limit(self):
         self.config = self.make_config()
         self.config.session_max_sec = 0.5

@@ -367,22 +367,30 @@ class Session:
         if not self.slot.acquire(timeout=self.config.busy_wait_sec):
             log("session refused: busy")
             return False
-        self.has_slot = True
-        try:
-            prune_shots(self.config)
-            self.dir = tempfile.mkdtemp(prefix="session-", dir=self.config.tmp_root)
-            self.proc = subprocess.Popen(
-                self.config.command,
-                cwd=self.dir,
-                env=child_env(self.dir),
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except (OSError, ValueError):
-            log("session failed: could not start the MCP server")
-            return False
+        # close() may have run while this waited (the time limit, or the client
+        # went away). It reads has_slot, dir and proc once, after it has set
+        # closed under this lock, so they are set under the same lock: either
+        # close() sees all of them, or nothing is started and the slot goes back.
+        with self.close_lock:
+            if self.closed:
+                self.slot.release()
+                return False
+            self.has_slot = True
+            try:
+                prune_shots(self.config)
+                self.dir = tempfile.mkdtemp(prefix="session-", dir=self.config.tmp_root)
+                self.proc = subprocess.Popen(
+                    self.config.command,
+                    cwd=self.dir,
+                    env=child_env(self.dir),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except (OSError, ValueError):
+                log("session failed: could not start the MCP server")
+                return False
         threading.Thread(target=self.from_child, daemon=True).start()
         return True
 
