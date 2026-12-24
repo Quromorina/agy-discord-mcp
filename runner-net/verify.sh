@@ -457,13 +457,20 @@ fi
 version=$(in_chrome node -p "require('/usr/local/lib/node_modules/chrome-devtools-mcp/package.json').version" 2>&1 || true)
 if [ "$version" = "1.17.0" ]; then pass "chrome-devtools-mcp is version 1.17.0"; else fail "chrome-devtools-mcp version: $version"; fi
 echo "      ($(in_chrome chromium --version 2>/dev/null || echo 'chromium --version failed'))"
-# For the record only: would Chrome's own sandbox start in this container?
-if in_chrome sh -c 'mkdir /tmp/probe && HOME=/tmp/probe timeout 30 chromium --headless --disable-gpu \
-  --disable-dev-shm-usage --user-data-dir=/tmp/probe/profile --dump-dom about:blank; status=$?; rm -rf /tmp/probe; exit $status' \
-  >/dev/null 2>"$WORK/sandbox.log"; then
-  echo "      INFO  Chrome starts WITH its own sandbox in this container on this host"
+# Why --no-sandbox is on the command line: under these limits (no capability,
+# no-new-privileges, Docker's default seccomp) Chrome's own sandbox cannot be
+# built. The same start with --no-sandbox is the control.
+start_chrome() {
+  in_chrome sh -c 'rm -rf /tmp/probe; mkdir /tmp/probe && HOME=/tmp/probe timeout 60 chromium --headless --disable-gpu \
+    --disable-dev-shm-usage --user-data-dir=/tmp/probe/profile "$@" --dump-dom about:blank; status=$?; rm -rf /tmp/probe; exit $status' \
+    sh "$@" >/dev/null 2>"$WORK/sandbox.log"
+}
+if ! start_chrome --no-sandbox; then
+  fail "Chrome does not start even with --no-sandbox, so the sandbox check proves nothing"
+elif start_chrome; then
+  fail "Chrome starts with its own sandbox here: --no-sandbox in chrome-mcp/server.py is not needed on this host and should go"
 else
-  echo "      INFO  Chrome does not start with its own sandbox here: $(grep -m1 -i -E 'sandbox|namespace|zygote' "$WORK/sandbox.log" | cut -c1-160)"
+  pass "Chrome's own sandbox cannot start under these limits (it starts with --no-sandbox): $(grep -m1 -i -E 'sandbox|namespace|zygote' "$WORK/sandbox.log" | cut -c1-120)"
 fi
 
 echo "== Chrome: a public page, through chrome-mcp from the runner"
@@ -558,6 +565,18 @@ else
   fail "Chrome's command line: $(grep -m1 chromium "$WORK/chrome-ps.log" | cut -c1-300)"
 fi
 echo "      INFO  memory with one page open: ${during:-unknown}; peak since start: ${peak:-unknown} bytes"
+# One small page must fit in half of the limit, or the limit is too tight for real pages.
+limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$chrome_id")
+case "$peak" in
+  '' | *[!0-9]*) fail "could not read agy-chrome's peak memory" ;;
+  *)
+    if [ "$peak" -le $((limit / 2)) ]; then
+      pass "memory: peak $((peak / 1048576)) MB with one small page, within half of the $((limit / 1048576)) MB limit"
+    else
+      fail "memory: peak $((peak / 1048576)) MB is over half of the $((limit / 1048576)) MB limit"
+    fi
+    ;;
+esac
 echo "      INFO  limits: $(docker inspect -f 'memory {{.HostConfig.Memory}} bytes, pids {{.HostConfig.PidsLimit}}' "$chrome_id")"
 sleep 3
 left=$(in_chrome python3 -c "$PS_CHROME" 2>/dev/null | grep -c -E 'chromium|chrome-devtools-mcp|crashpad' || true)

@@ -782,7 +782,11 @@ docker compose exec agy-runner agy mcp add chrome-devtools /usr/local/bin/chrome
 docker compose exec agy-runner agy mcp list
 ```
 
-名前は `chrome-devtools`、コマンドは `/usr/local/bin/chrome-mcp`、引数なし。この形から 1 文字でも違う登録（別の名前、引数つき、URL での登録、ほかの MCP サーバーとの併用）は、runner が `mcp_configured` で実行を断ります。`agy mcp add` が書く先は `agy-runner-home` ボリュームの中（`~/.gemini/config/mcp_config.json`）です。
+名前は `chrome-devtools`、コマンドは `/usr/local/bin/chrome-mcp`、引数なし。この形から 1 文字でも違う登録（別の名前、引数つき、URL での登録、ほかの MCP サーバーとの併用）は、runner が `mcp_configured` で実行を断ります。`agy mcp add` が書く先は `agy-runner-home` ボリュームの中（agy の公式資料では `~/.gemini/config/mcp_config.json`）です。登録された中身は次の形になるはずです。`agy mcp add` がこれと違う項目を足していて `mcp_configured` になる場合は、どの項目が足されたかを控えてください（runner が通すのは `command`・`args` のほか、`disabled`・`enabledTools`・`disabledTools`・`timeoutSeconds`・空の `env` だけです）。
+
+```json
+{ "mcpServers": { "chrome-devtools": { "command": "/usr/local/bin/chrome-mcp", "args": [] } } }
+```
 
 #### 4. 確認
 
