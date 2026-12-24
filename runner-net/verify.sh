@@ -460,10 +460,13 @@ echo "      ($(in_chrome chromium --version 2>/dev/null || echo 'chromium --vers
 # Why --no-sandbox is on the command line: under these limits (no capability,
 # no-new-privileges, Docker's default seccomp) Chrome's own sandbox cannot be
 # built. The same start with --no-sandbox is the control.
+# Each try runs in a container of its own with the same limits, so nothing of
+# it is left in agy-chrome.
 start_chrome() {
-  in_chrome sh -c 'rm -rf /tmp/probe; mkdir /tmp/probe && HOME=/tmp/probe timeout 60 chromium --headless --disable-gpu \
-    --disable-dev-shm-usage --user-data-dir=/tmp/probe/profile "$@" --dump-dom about:blank; status=$?; rm -rf /tmp/probe; exit $status' \
-    sh "$@" >/dev/null 2>"$WORK/sandbox.log"
+  timeout 120 docker run --rm --init --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+    --pids-limit 512 --memory 1536m --tmpfs /tmp:size=384m,mode=1777 --network none -e HOME=/tmp \
+    --entrypoint chromium agy-chrome:verify --headless --disable-gpu --disable-dev-shm-usage \
+    --user-data-dir=/tmp/profile "$@" --dump-dom about:blank >/dev/null 2>"$WORK/sandbox.log"
 }
 if ! start_chrome --no-sandbox; then
   fail "Chrome does not start even with --no-sandbox, so the sandbox check proves nothing"

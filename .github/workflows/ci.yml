@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       matrix:
         # Temporary, to find the figure: removed again before this is ready.
-        memory-mb: [256, 384, 512, 768]
+        memory-mb: [128, 192, 256, 768]
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config --quiet
