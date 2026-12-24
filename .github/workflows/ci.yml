@@ -28,11 +28,16 @@ jobs:
   # installed in the image but never run, so no login is involved.
   runner-containers:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Temporary, to find the figure: removed again before this is ready.
+        memory-mb: [256, 384, 512, 768]
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config --quiet
       # Strict: a check that had to be skipped fails the job.
-      - run: VERIFY_STRICT=1 bash runner-net/verify.sh
+      - run: VERIFY_STRICT=1 VERIFY_CHROME_MEMORY_MB=${{ matrix.memory-mb }} bash runner-net/verify.sh
 
   test-windows:
     runs-on: windows-latest

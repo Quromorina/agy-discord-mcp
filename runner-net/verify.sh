@@ -489,6 +489,8 @@ in_chrome python3 -c "$PS_CHROME" > "$WORK/chrome-ps.log" 2>/dev/null || true
 listening=$(in_chrome sh -c 'awk "\$4 == \"0A\" && \$2 !~ /^0B00007F:/" /proc/net/tcp /proc/net/tcp6 2>/dev/null | wc -l' || echo "?")
 during=$(docker stats --no-stream --format '{{.MemUsage}}, {{.PIDs}} processes' "$chrome_id" 2>/dev/null || true)
 peak=$(in_chrome sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null' || true)
+working=$(in_chrome sh -c 'current=$(cat /sys/fs/cgroup/memory.current) \
+  && cache=$(awk "/^inactive_file /{print \$2}" /sys/fs/cgroup/memory.stat) && echo $((current - cache))' 2>/dev/null || true)
 wait "$PROBE" || true
 sed 's/^/      | /' "$WORK/probe-main.log" | cut -c1-400
 got() { grep -q "$1" "$WORK/probe-main.log"; }
@@ -565,15 +567,18 @@ else
   fail "Chrome's command line: $(grep -m1 chromium "$WORK/chrome-ps.log" | cut -c1-300)"
 fi
 echo "      INFO  memory with one page open: ${during:-unknown}; peak since start: ${peak:-unknown} bytes"
-# One small page must fit in half of the limit, or the limit is too tight for real pages.
+# One small page must fit in half of the limit, or the limit is too tight for
+# real pages. Measured the way "docker stats" does: what the container holds
+# minus file cache the kernel can drop. VERIFY_CHROME_MEMORY_MB sets another bound.
 limit=$(docker inspect -f '{{.HostConfig.Memory}}' "$chrome_id")
-case "$peak" in
-  '' | *[!0-9]*) fail "could not read agy-chrome's peak memory" ;;
+bound=${VERIFY_CHROME_MEMORY_MB:-$((limit / 2097152))}
+case "$working" in
+  '' | *[!0-9]*) fail "could not read agy-chrome's memory use" ;;
   *)
-    if [ "$peak" -le $((limit / 2)) ]; then
-      pass "memory: peak $((peak / 1048576)) MB with one small page, within half of the $((limit / 1048576)) MB limit"
+    if [ "$working" -le $((bound * 1048576)) ]; then
+      pass "memory: $((working / 1048576)) MB in use with one small page open (bound $bound MB, limit $((limit / 1048576)) MB)"
     else
-      fail "memory: peak $((peak / 1048576)) MB is over half of the $((limit / 1048576)) MB limit"
+      fail "memory: $((working / 1048576)) MB in use with one small page open, over the bound of $bound MB"
     fi
     ;;
 esac
