@@ -29,17 +29,11 @@ jobs:
   # conversation is run, so no login is involved.
   runner-containers:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Temporary: several runs at once, to see that the checks are steady
-        # (the upper four) and where the memory figure lies (the lower four).
-        memory-mb: [128, 160, 192, 224, 384, 512, 768, 1024]
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config --quiet
       # Strict: a check that had to be skipped fails the job.
-      - run: VERIFY_STRICT=1 VERIFY_CHROME_MEMORY_MB=${{ matrix.memory-mb }} bash runner-net/verify.sh
+      - run: VERIFY_STRICT=1 bash runner-net/verify.sh
 
   test-windows:
     runs-on: windows-latest
