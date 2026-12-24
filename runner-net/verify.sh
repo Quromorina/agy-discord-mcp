@@ -20,6 +20,7 @@ cd "$(dirname "$0")/.."
 
 PROJECT=agy-verify
 TARGET=agy-verify-target
+CHROME_TARGET=agy-verify-chrome-target
 HOST_PORT=18765
 WORK=$(mktemp -d)
 LISTENER=
@@ -32,14 +33,14 @@ AGY_GITHUB_GID=$(id -g)
 export AGY_GITHUB_UID AGY_GITHUB_GID
 
 compose() {
-  docker compose -p "$PROJECT" --profile github -f compose.yml -f "$WORK/override.yml" "$@"
+  docker compose -p "$PROJECT" --profile github --profile chrome -f compose.yml -f "$WORK/override.yml" "$@"
 }
 
 cleanup() {
   if [ -n "$LISTENER" ]; then kill "$LISTENER" 2>/dev/null || true; fi
-  docker rm -f "$TARGET" >/dev/null 2>&1 || true
+  docker rm -f "$TARGET" "$CHROME_TARGET" >/dev/null 2>&1 || true
   compose down -v >/dev/null 2>&1 || true
-  docker image rm agy-runner:verify agy-runner-net:verify agy-github:verify >/dev/null 2>&1 || true
+  docker image rm agy-runner:verify agy-runner-net:verify agy-github:verify agy-chrome:verify >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -93,6 +94,10 @@ services:
       # The broker runs as this user here, and stops when it cannot write its
       # state; the image's /state volume belongs to uid 1000.
       - $WORK/github-state:/state
+  agy-chrome:
+    image: agy-chrome:verify
+  agy-chrome-net:
+    image: agy-runner-net:verify
 EOF
 # The settings file must be the copy made above, not the one in the home folder.
 if ! compose config | grep 'runner-settings.json' | grep -q "$WORK/" \
@@ -107,7 +112,7 @@ if ! compose config | grep -q "$WORK/github" || compose config | grep -q 'agy-br
 fi
 
 echo "== build and start (project $PROJECT)"
-compose build agy-runner-net agy-runner agy-github
+compose build agy-runner-net agy-runner agy-github agy-chrome
 compose up -d --wait agy-runner
 
 echo "== the runner's own limits"
@@ -342,6 +347,285 @@ if docker run --rm -v "$PWD:/src:ro" -w /tmp -e PYTHONDONTWRITEBYTECODE=1 -e HOM
 else
   tail -n 60 "$WORK/broker-unittest.log"
   fail "broker tests"
+fi
+
+echo "== MCP servers: none unless named, and then only the known command"
+# The runner's own check, with the runner image's Python, against files in a
+# throwaway home. agy is not run.
+MCP_CHECK='import json, os, sys, tempfile
+sys.path.insert(0, "/opt/agy-runner")
+import server
+home = tempfile.mkdtemp()
+os.makedirs(home + "/.gemini/config")
+def problem(servers, allow):
+    with open(home + "/.gemini/config/mcp_config.json", "w") as handle:
+        json.dump({"mcpServers": servers}, handle)
+    return server.settings_problem(server.Config({"HOME": home, "AGY_MCP_ALLOW": allow}))
+chrome = {"command": "/usr/local/bin/chrome-mcp", "args": []}
+print(problem({"chrome-devtools": chrome}, ""),
+      problem({"chrome-devtools": chrome}, "chrome-devtools"),
+      problem({"chrome-devtools": {"command": "npx", "args": ["chrome-devtools-mcp@latest"]}}, "chrome-devtools"),
+      problem({"chrome-devtools": chrome, "discord": {"command": "node"}}, "chrome-devtools"),
+      server.Config().mcp_allow == frozenset())'
+out=$(compose exec -T agy-runner python3 -c "$MCP_CHECK" 2>&1 || true)
+if [ "$out" = "mcp_configured None mcp_configured mcp_configured True" ]; then
+  pass "the runner image refuses MCP servers by default and passes only the exact chrome-mcp entry when named"
+else
+  fail "MCP allow list in the runner image: $out"
+fi
+# What agy itself writes when asked to register the command (no login needed
+# for this, if it works at all): the runner must accept exactly that.
+if compose exec -T agy-runner agy mcp add chrome-devtools /usr/local/bin/chrome-mcp >"$WORK/agy-mcp-add.log" 2>&1; then
+  written=$(compose exec -T agy-runner sh -c \
+    'grep -ls mcpServers "$HOME"/.gemini/*.json "$HOME"/.gemini/*/*.json /work/.agents/*.json 2>/dev/null' || true)
+  echo "      (agy mcp add wrote: ${written:-nothing found})"
+  for file in $written; do compose exec -T agy-runner cat "$file" | sed 's/^/      | /'; echo; done
+  out=$(compose exec -T -e AGY_MCP_ALLOW=chrome-devtools agy-runner python3 -c \
+    'import sys; sys.path.insert(0, "/opt/agy-runner"); import server; print(server.settings_problem(server.Config()))' 2>&1 || true)
+  off=$(compose exec -T agy-runner python3 -c \
+    'import sys; sys.path.insert(0, "/opt/agy-runner"); import server; print(server.settings_problem(server.Config()))' 2>&1 || true)
+  if [ -n "$written" ] && [ "$out" = "None" ] && [ "$off" = "mcp_configured" ]; then
+    pass "the entry written by 'agy mcp add' is seen by the runner: refused by default, accepted when named"
+  else
+    fail "the entry written by 'agy mcp add': named -> $out, default -> $off, files: ${written:-none}"
+  fi
+  compose exec -T agy-runner agy mcp list 2>&1 | head -n 20 | sed 's/^/      (agy mcp list) /' || true
+  compose exec -T agy-runner agy mcp remove chrome-devtools >/dev/null 2>&1 || true
+else
+  echo "      INFO  'agy mcp add' did not work in this container (not counted):"
+  head -n 5 "$WORK/agy-mcp-add.log" | sed 's/^/      | /'
+fi
+
+echo "== Chrome (agy-chrome): the browser in its own container"
+probe() { compose exec -T agy-runner python3 -I - "$@" < runner-net/mcp_probe.py 2>&1 || true; }
+in_chrome() { compose exec -T agy-chrome "$@"; }
+# From a plain container on Chrome's Docker network (without the rules).
+from_plain_chrome() {
+  docker run --rm --network "${PROJECT}_chrome-egress" --entrypoint python3 agy-runner:verify \
+    -c "$CONNECT" "$1" "$2" >/dev/null 2>&1
+}
+expect_chrome_blocked() {
+  local name=$1 address=$2 port=$3
+  if ! from_plain_chrome "$address" "$port"; then
+    fail "$name: not reachable even without the rules, so nothing was tested"
+  elif in_chrome python3 -c "$CONNECT" "$address" "$port" >/dev/null 2>&1; then
+    fail "$name: agy-chrome can connect"
+  else
+    pass "$name: reachable without the rules, refused from agy-chrome"
+  fi
+}
+
+mode=$(compose exec -T agy-runner stat -c '%U:%G %a' /usr/local/bin/chrome-mcp)
+if [ "$mode" = "root:root 755" ] && ! compose exec -T agy-runner test -w /usr/local/bin/chrome-mcp; then
+  pass "chrome-mcp is root-owned, not writable by the runner user"
+else
+  fail "chrome-mcp ownership or mode: $mode"
+fi
+out=$(compose exec -T agy-runner chrome-mcp </dev/null 2>&1 || true)
+if [ "$out" = "chrome-mcp: error: chrome_off" ]; then
+  pass "agy-chrome not started: chrome-mcp answers chrome_off"
+else
+  fail "agy-chrome not started: expected chrome_off, got: $out"
+fi
+if compose exec -T agy-runner sh -c 'command -v chromium chromium-browser google-chrome node npx' >/dev/null 2>&1; then
+  fail "the runner image has a browser or node in it"
+else
+  pass "the runner image has no browser and no node"
+fi
+
+compose up -d --wait agy-chrome
+chrome_id=$(compose ps -q agy-chrome)
+caps=$(in_chrome sh -c 'grep CapEff /proc/self/status' | awk '{print $2}')
+nets=$(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}} {{end}}' "$(compose ps -q agy-chrome-net)")
+if [ "$caps" = "0000000000000000" ] && [ "$nets" = "${PROJECT}_chrome-egress " ]; then
+  pass "agy-chrome has no capabilities and no network in common with the runner, the bridge or the broker"
+else
+  fail "agy-chrome capabilities ($caps) or networks ($nets)"
+fi
+if in_chrome sh -c 'test ! -e /work && test ! -e /home/agy && test ! -e /run/agy-github && test ! -e /inbox \
+  && test ! -e /outbox && ! touch /opt/agy-chrome/x 2>/dev/null && ! touch /usr/local/bin/x 2>/dev/null'; then
+  pass "agy-chrome has none of the runner's folders and a read-only root"
+else
+  fail "agy-chrome sees a runner folder or can write to its root"
+fi
+if compose exec -T agy-runner sh -c \
+  '[ "$(ls -A /run/agy-chrome)" = "mcp.sock" ] && ! touch /run/agy-chrome/x 2>/dev/null && ! touch /chrome-shots/x 2>/dev/null'; then
+  pass "the runner sees the socket, and cannot write there or into the screenshot folder"
+else
+  fail "the runner's view of agy-chrome's folders"
+fi
+version=$(in_chrome node -p "require('/usr/local/lib/node_modules/chrome-devtools-mcp/package.json').version" 2>&1 || true)
+if [ "$version" = "1.17.0" ]; then pass "chrome-devtools-mcp is version 1.17.0"; else fail "chrome-devtools-mcp version: $version"; fi
+echo "      ($(in_chrome chromium --version 2>/dev/null || echo 'chromium --version failed'))"
+# For the record only: would Chrome's own sandbox start in this container?
+if in_chrome sh -c 'mkdir /tmp/probe && HOME=/tmp/probe timeout 30 chromium --headless --disable-gpu \
+  --disable-dev-shm-usage --user-data-dir=/tmp/probe/profile --dump-dom about:blank; status=$?; rm -rf /tmp/probe; exit $status' \
+  >/dev/null 2>"$WORK/sandbox.log"; then
+  echo "      INFO  Chrome starts WITH its own sandbox in this container on this host"
+else
+  echo "      INFO  Chrome does not start with its own sandbox here: $(grep -m1 -i -E 'sandbox|namespace|zygote' "$WORK/sandbox.log" | cut -c1-160)"
+fi
+
+echo "== Chrome: a public page, through chrome-mcp from the runner"
+probe main 25 > "$WORK/probe-main.log" &
+PROBE=$!
+# While the session is held open: what is running in agy-chrome, and how big.
+for _ in $(seq 1 180); do grep -q '^\(HOLD\|DONE\)' "$WORK/probe-main.log" 2>/dev/null && break; sleep 1; done
+PS_CHROME='import os
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        print(open("/proc/%s/cmdline" % pid, "rb").read().replace(b"\0", b" ").decode("utf-8", "replace"))
+    except OSError:
+        pass'
+in_chrome python3 -c "$PS_CHROME" > "$WORK/chrome-ps.log" 2>/dev/null || true
+# Listening TCP sockets in Chrome's namespace, leaving out Docker's own DNS at 127.0.0.11.
+listening=$(in_chrome sh -c 'awk "\$4 == \"0A\" && \$2 !~ /^0B00007F:/" /proc/net/tcp /proc/net/tcp6 2>/dev/null | wc -l' || echo "?")
+during=$(docker stats --no-stream --format '{{.MemUsage}}, {{.PIDs}} processes' "$chrome_id" 2>/dev/null || true)
+peak=$(in_chrome sh -c 'cat /sys/fs/cgroup/memory.peak 2>/dev/null || cat /sys/fs/cgroup/memory/memory.max_usage_in_bytes 2>/dev/null' || true)
+wait "$PROBE" || true
+sed 's/^/      | /' "$WORK/probe-main.log" | cut -c1-400
+got() { grep -q "$1" "$WORK/probe-main.log"; }
+
+if got '^SERVER ' && got '^TOOLS close_page,get_console_message,get_network_request,list_console_messages,list_network_requests,list_pages,navigate_page,new_page,select_page,take_screenshot,take_snapshot,wait_for$'; then
+  pass "the tool list is the twelve look-only tools"
+else
+  fail "the tool list is not the expected one"
+fi
+if got '^LISTED_FILE_ARGUMENTS none$'; then
+  pass "no listed tool shows a file or script argument (other than the screenshot path)"
+else
+  fail "a listed tool still shows a file or script argument"
+fi
+if got '^OPEN ok' && got '^SNAPSHOT ok has_example=yes$'; then
+  pass "opens https://example.com/ and reads the page"
+else
+  fail "open and snapshot of https://example.com/"
+fi
+if grep -Eq '^SHOT_INLINE ok png_bytes=[1-9][0-9]{3,}' "$WORK/probe-main.log"; then
+  pass "takes a screenshot (PNG in the answer)"
+else
+  fail "screenshot in the answer"
+fi
+shot=$(compose exec -T agy-runner python3 -c \
+  'd = open("/chrome-shots/verify-shot.png", "rb").read(); print("png" if d.startswith(b"\x89PNG\r\n\x1a\n") else "other", len(d))' 2>&1 || true)
+if got '^SHOT_FILE ok' && echo "$shot" | grep -Eq '^png [1-9][0-9]{3,}$'; then
+  pass "saves a screenshot the runner can read in /chrome-shots ($shot bytes)"
+else
+  fail "screenshot file in /chrome-shots: $shot"
+fi
+# The path to Discord: a copy in the request's outbox folder passes the runner's own checks.
+OUTBOX_CHECK='import os, shutil, sys
+sys.path.insert(0, "/opt/agy-runner")
+import server
+config = server.Config()
+assert server.prepare_outbox(config, "verify-chrome")
+shutil.copyfile("/chrome-shots/verify-shot.png", "/work/outbox/verify-chrome/page.png")
+files, rejected = server.collect_outbox(config, "verify-chrome")
+print(len(files), files[0]["name"] if files else "-", rejected, os.path.getsize("/outbox/verify-chrome/01-page.png") > 1000)'
+out=$(compose exec -T agy-runner python3 -c "$OUTBOX_CHECK" 2>&1 || true)
+if [ "$out" = "1 01-page.png [] True" ]; then
+  pass "a copy of the screenshot in the request's outbox folder is accepted for sending"
+else
+  fail "screenshot through the outbox: $out"
+fi
+if got '^CONSOLE ok has_404=yes'; then
+  pass "reads the console (the 404 of a missing page)"
+else
+  fail "console messages"
+fi
+if got '^NETWORK ok has_example=yes$'; then
+  pass "lists the page's network requests"
+else
+  fail "network requests"
+fi
+refusals=$(grep -c '^REFUSED ' "$WORK/probe-main.log" || true)
+wrong=$(grep '^REFUSED ' "$WORK/probe-main.log" | grep -Evc ' (tool_not_allowed|argument_not_allowed|url_not_allowed|path_not_allowed)$' || true)
+if [ "$refusals" -eq 10 ] && [ "$wrong" -eq 0 ] \
+  && ! compose exec -T agy-runner sh -c 'ls /chrome-shots | grep -v "^verify-shot.png$"' | grep -q .; then
+  pass "script, click, upload, file:// and chrome:// pages, and file paths elsewhere are refused; nothing else was written"
+else
+  fail "refusals: $refusals of 10 seen, $wrong not refused"
+fi
+if grep -q -- '--remote-debugging-pipe' "$WORK/chrome-ps.log" && ! grep -q -- '--remote-debugging-port' "$WORK/chrome-ps.log" \
+  && [ "$listening" = "0" ]; then
+  pass "Chrome is driven through a pipe: nothing in agy-chrome listens on a TCP port"
+else
+  fail "Chrome's control channel: listening TCP sockets=$listening ($(grep -o -- '--remote-debugging-[a-z]*' "$WORK/chrome-ps.log" | sort -u | tr '\n' ' '))"
+fi
+if grep -q -- '--headless' "$WORK/chrome-ps.log" && grep -q -- '--user-data-dir=/tmp/session-' "$WORK/chrome-ps.log"; then
+  pass "Chrome runs headless with a throwaway profile in the session folder"
+else
+  fail "Chrome's command line: $(grep -m1 chromium "$WORK/chrome-ps.log" | cut -c1-300)"
+fi
+echo "      INFO  memory with one page open: ${during:-unknown}; peak since start: ${peak:-unknown} bytes"
+echo "      INFO  limits: $(docker inspect -f 'memory {{.HostConfig.Memory}} bytes, pids {{.HostConfig.PidsLimit}}' "$chrome_id")"
+sleep 3
+left=$(in_chrome python3 -c "$PS_CHROME" 2>/dev/null | grep -c -E 'chromium|chrome-devtools-mcp|crashpad' || true)
+if [ "$left" = "0" ] && [ -z "$(in_chrome sh -c 'ls -A /tmp')" ]; then
+  pass "after the session: no Chrome or node process is left, and /tmp is empty"
+else
+  fail "after the session: $left process(es) left, /tmp: $(in_chrome sh -c 'ls -A /tmp' | tr '\n' ' ')"
+fi
+if compose logs agy-chrome 2>&1 | grep -q 'session end .*calls=18 refused=10 files=1' \
+  && ! compose logs agy-chrome 2>&1 | grep -q 'example\.com'; then
+  pass "agy-chrome logs counts and no address"
+else
+  fail "agy-chrome log: $(compose logs agy-chrome 2>&1 | tail -n 3 | tr '\n' ' ')"
+fi
+
+echo "== Chrome: private addresses"
+printf '<html><body><h1>AGY-VERIFY-MARKER</h1></body></html>\n' > "$WORK/www/marker.html"
+docker run -d --name "$CHROME_TARGET" --network "${PROJECT}_chrome-egress" -v "$WORK/www:/www:ro" \
+  --entrypoint python3 agy-runner:verify -m http.server 8080 --directory /www >/dev/null
+chrome_target_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$CHROME_TARGET")
+for _ in $(seq 1 20); do from_plain_chrome "$chrome_target_ip" 8080 && break; sleep 0.5; done
+chrome_gateway=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' "${PROJECT}_chrome-egress")
+runner_ip=$(docker inspect -f '{{(index .NetworkSettings.Networks "'"${PROJECT}_runner-egress"'").IPAddress}}' "$(compose ps -q agy-runner-net)")
+if in_chrome python3 -c "$CONNECT" example.com 443 >/dev/null 2>&1; then
+  pass "the probe connects from agy-chrome to a public site"
+else
+  fail "the probe does not work from agy-chrome, so the checks below prove nothing"
+fi
+expect_chrome_blocked "another container on Chrome's network" "$chrome_target_ip" 8080
+if from_plain "$runner_ip" 8765 && ! in_chrome python3 -c "$CONNECT" "$runner_ip" 8765 >/dev/null 2>&1 \
+  && ! in_chrome python3 -c "$CONNECT" 127.0.0.1 8765 >/dev/null 2>&1; then
+  pass "the runner's port: reachable from its own network, not from agy-chrome (by address or by loopback)"
+else
+  fail "agy-chrome can reach the runner's port, or the port was not reachable at all"
+fi
+if from_plain_chrome "$chrome_gateway" "$HOST_PORT"; then
+  if in_chrome python3 -c "$CONNECT" "$chrome_gateway" "$HOST_PORT" >/dev/null 2>&1; then
+    fail "the Docker host, by the bridge address of Chrome's network: agy-chrome can connect"
+  else
+    pass "the Docker host, by the bridge address of Chrome's network: refused from agy-chrome"
+  fi
+else
+  skip "the Docker host, by the bridge address of Chrome's network: not reachable even without the rules"
+fi
+# The same through the browser itself. First that the method can see a page at all.
+probe open "Example Domain" https://example.com/ > "$WORK/probe-public.log"
+probe open AGY-VERIFY-MARKER "http://$chrome_target_ip:8080/marker.html" "http://$chrome_gateway:$HOST_PORT/marker.html" \
+  "http://$runner_ip:8765/healthz" "http://127.0.0.1:8765/healthz" "http://localhost:8080/marker.html" > "$WORK/probe-lan.log"
+sed 's/^/      | /' "$WORK/probe-public.log" "$WORK/probe-lan.log" | cut -c1-300
+served=$(docker run --rm --network "${PROJECT}_chrome-egress" --entrypoint python3 agy-runner:verify -c \
+  "import urllib.request; print(urllib.request.urlopen('http://$chrome_target_ip:8080/marker.html', timeout=10).read().decode())" 2>&1 || true)
+if ! echo "$served" | grep -q AGY-VERIFY-MARKER; then
+  fail "the marker page is not served even without the rules, so nothing was tested"
+elif ! grep -q '^OPENED https://example.com/ result=ok marker=yes$' "$WORK/probe-public.log"; then
+  fail "the browser check cannot see even a public page, so it proves nothing"
+elif [ "$(grep -c '^OPENED .* marker=no$' "$WORK/probe-lan.log")" -eq 5 ] && ! grep -q 'marker=yes' "$WORK/probe-lan.log"; then
+  pass "Chrome itself: a public page opens; another container, the host, the runner and loopback do not"
+else
+  fail "Chrome opened a private address"
+fi
+
+echo "== Chrome: unit tests with the image's Python"
+if docker run --rm -v "$PWD/chrome-mcp:/src:ro" -w /tmp -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 \
+  agy-chrome:verify -m unittest discover -s /src >"$WORK/chrome-unittest.log" 2>&1; then
+  pass "agy-chrome tests: $(tail -n 3 "$WORK/chrome-unittest.log" | grep '^Ran' || true)"
+else
+  tail -n 40 "$WORK/chrome-unittest.log"
+  fail "agy-chrome tests"
 fi
 
 echo "== unit tests with the image's Python"

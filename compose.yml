@@ -21,6 +21,15 @@
 #               The runner talks to it through a Unix socket in the
 #               agy-github-sock volume (read-only in the runner).
 #
+#   agy-chrome  Optional (profile "chrome"). Chrome and the Chrome DevTools MCP
+#               server, with no login, token or work folder. The runner talks
+#               to it through a Unix socket in the agy-chrome-sock volume
+#               (read-only in the runner) and reads its screenshots from the
+#               agy-chrome-shots volume (read-only in the runner).
+#   agy-chrome-net  Like agy-runner-net, for agy-chrome: a network namespace of
+#               its own with the same egress rules, so a page cannot reach a
+#               private address, nor the runner's port.
+#
 # Files on the host, all owned by you (see "試験の手順" in README.md):
 #   ~/.config/agy-bridge/token                 bot token, one line, mode 600
 #   ~/.config/agy-bridge/access.json           copy of access.example.json
@@ -87,6 +96,10 @@ services:
       # the shell or in .env. Empty means gh-broker's defaults (see README).
       AGY_GIT_AUTHOR_NAME: ${AGY_GIT_AUTHOR_NAME:-}
       AGY_GIT_AUTHOR_EMAIL: ${AGY_GIT_AUTHOR_EMAIL:-}
+      # MCP servers a run may have. Empty (the default) means none: a run is
+      # refused while agy has any MCP server registered. The one name the
+      # runner knows is "chrome-devtools" (see "Chrome" in README.md).
+      AGY_MCP_ALLOW: ${AGY_MCP_ALLOW:-}
       # Same paths as in the bridge, so a path means the same file on both sides.
       AGY_INBOX_DIR: /inbox
       AGY_OUTBOX_DIR: /outbox
@@ -100,6 +113,10 @@ services:
       # Where agy-github puts its socket. Empty unless that service is started
       # (it is off by default); read-only here.
       - agy-github-sock:/run/agy-github:ro
+      # Where agy-chrome puts its socket and its screenshots. Both empty unless
+      # that service is started (it is off by default); read-only here.
+      - agy-chrome-sock:/run/agy-chrome:ro
+      - agy-chrome-shots:/chrome-shots:ro
       # What agy may do. Read-only, so a run cannot widen its own permissions.
       - ${HOME}/.config/agy-bridge/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
     # No network of its own: it joins agy-runner-net's, and only once the
@@ -189,6 +206,74 @@ services:
       timeout: 5s
       retries: 6
 
+  # Off by default: only started with "--profile chrome" (see "Chrome" in
+  # README.md). Chrome and chrome-devtools-mcp live here and not in the runner,
+  # so a page that takes over the browser finds no agy login, no GitHub
+  # socket and no work folder. Chrome runs without its own sandbox here (the
+  # container has no privilege to build one), which makes these limits the
+  # boundary: no capability, a read-only root, no network of its own.
+  agy-chrome:
+    profiles: [chrome]
+    build: ./chrome-mcp
+    image: agy-chrome:local
+    init: true
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 512
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    tmpfs:
+      # Chrome's throwaway profile and cache; counted against mem_limit.
+      - /tmp:size=384m,mode=1777
+    environment:
+      # Tool groups beyond looking at pages: "input" (click, type) and/or
+      # "script" (run JavaScript in the page). Empty by default.
+      CHROME_MCP_EXTRA: ${AGY_CHROME_EXTRA:-}
+    volumes:
+      - agy-chrome-sock:/run/agy-chrome
+      - agy-chrome-shots:/chrome-shots
+    # Joins agy-chrome-net's namespace once the egress rules there are in
+    # place; with no capability, nothing in here can change them.
+    network_mode: "service:agy-chrome-net"
+    depends_on:
+      agy-chrome-net:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /opt/agy-chrome/server.py, check]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+  # The same image and rules as agy-runner-net, in a namespace of its own:
+  # sharing the runner's would put the runner's port on Chrome's loopback.
+  agy-chrome-net:
+    profiles: [chrome]
+    build: ./runner-net
+    image: agy-runner-net:local
+    init: true
+    restart: "no"
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 64m
+    tmpfs:
+      - /run
+    dns:
+      - ${AGY_RUNNER_DNS_1:-1.1.1.1}
+      - ${AGY_RUNNER_DNS_2:-8.8.8.8}
+    environment:
+      RUNNER_DNS_SERVERS: "${AGY_RUNNER_DNS_1:-1.1.1.1} ${AGY_RUNNER_DNS_2:-8.8.8.8}"
+    networks: [chrome-egress]
+    healthcheck:
+      test: [CMD, /usr/local/sbin/firewall.sh, check]
+      interval: 5s
+      timeout: 5s
+      retries: 6
+
 networks:
   # Bridge <-> runner only. No route out, nothing published.
   relay:
@@ -199,6 +284,8 @@ networks:
   runner-egress: {}
   # Outbound access for github.com, used by agy-github only.
   github-egress: {}
+  # Outbound access for the pages Chrome opens, used by agy-chrome only.
+  chrome-egress: {}
 
 secrets:
   discord_bot_token:
@@ -212,3 +299,5 @@ volumes:
   agy-outbox: {}
   agy-github-state: {}
   agy-github-sock: {}
+  agy-chrome-sock: {}
+  agy-chrome-shots: {}

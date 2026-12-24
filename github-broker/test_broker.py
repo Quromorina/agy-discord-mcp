@@ -1712,7 +1712,8 @@ class ExampleFiles(unittest.TestCase):
             settings = json.load(handle)
         # No "command(git ...)": agy's commands start in the work folder, where
         # there is no repository; gh-broker status / diff / commit do that work.
-        self.assertEqual(settings["permissions"]["allow"], [
+        commands = [entry for entry in settings["permissions"]["allow"] if entry.startswith("command(")]
+        self.assertEqual(commands, [
             "command(python3)", "command(ls)", "command(cat)", "command(mkdir)", "command(fetch-page)",
             "command(gh-broker)",
         ])
