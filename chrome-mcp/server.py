@@ -333,7 +333,13 @@ class Session:
                 return True
             if "filePath" in (message["params"].get("arguments") or {}):
                 self.shots += 1
-        elif method == "tools/list" and isinstance(request_id, (str, int)):
+        elif method == "tools/list":
+            # The answer is recognised by its id, so the id must be one that can be.
+            if not isinstance(request_id, (str, int)) or isinstance(request_id, bool):
+                if "id" in message:
+                    self.send({"jsonrpc": "2.0", "id": request_id,
+                               "error": {"code": -32600, "message": "tools/list needs a string or integer id"}})
+                return True
             self.pending_lists.add(request_id)
         if not self.start_child():
             if "id" in message and method is not None:
@@ -341,7 +347,10 @@ class Session:
                            "error": {"code": -32000, "message": "agy-chrome: busy or unavailable"}})
             return False
         try:
-            self.proc.stdin.write(line)
+            # What was checked is what is sent: the message is written out
+            # again from its parsed form, never the client's own bytes (which
+            # another parser could read differently, e.g. a repeated key).
+            self.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
         except (OSError, ValueError):
             return False

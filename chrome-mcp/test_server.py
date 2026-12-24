@@ -297,6 +297,47 @@ class FrontTest(unittest.TestCase):
         self.assertIn("echo", client.ask("ping")["result"])
         self.assertEqual([line["method"] for line in self.lines("seen.jsonl")], ["initialize", "ping"])
 
+    def test_what_was_checked_is_what_is_sent(self):
+        client = self.start()
+        client.ask("initialize", {})
+        # A repeated key: the last one counts here, and only that one travels on.
+        client.sock.sendall(
+            b'{"jsonrpc": "2.0", "id": 50, "method": "tools/call", '
+            b'"params": {"name": "evaluate_script", "arguments": {"function": "FIRST"}}, '
+            b'"params": {"name": "list_pages", "arguments": {}}}\n'
+        )
+        answer = client.read()
+        self.assertEqual(answer["result"]["echo"]["params"], {"name": "list_pages", "arguments": {}})
+        client.sock.sendall(
+            b'{"jsonrpc": "2.0", "id": 51, "method": "tools/call", '
+            b'"params": {"name": "list_pages", "arguments": {}}, '
+            b'"params": {"name": "evaluate_script", "arguments": {"function": "LAST"}}}\n'
+        )
+        self.assertEqual(refused(client.read()), "tool_not_allowed")
+        client.sock.sendall(
+            b'{"jsonrpc": "2.0", "id": 52, "method": "tools/call", "method": "ping", '
+            b'"params": {"name": "evaluate_script", "arguments": {"function": "HIDDEN"}}}\n'
+        )
+        self.assertEqual(client.read()["result"]["echo"]["method"], "ping")
+        with open(os.path.join(self.bin, "seen.jsonl")) as handle:
+            seen = handle.read()
+        self.assertNotIn("FIRST", seen)
+        self.assertNotIn("LAST", seen)
+        self.assertNotIn("tools/call\", \"method", seen)
+        self.assertEqual(seen.count("\n"), 3)
+
+    def test_a_tool_list_request_needs_an_id_its_answer_can_be_matched_by(self):
+        client = self.start()
+        client.ask("initialize", {})
+        for request_id in (1.5, None, True, [1], {"a": 1}):
+            client.send({"jsonrpc": "2.0", "id": request_id, "method": "tools/list"})
+            self.assertEqual(client.read()["error"]["code"], -32600, request_id)
+        client.send({"jsonrpc": "2.0", "method": "tools/list"})
+        client.send({"jsonrpc": "2.0", "id": "abc", "method": "tools/list"})
+        names = [tool["name"] for tool in client.read()["result"]["tools"]]
+        self.assertEqual(sorted(names), ["get_network_request", "navigate_page", "take_screenshot"])
+        self.assertEqual([line["method"] for line in self.lines("seen.jsonl")], ["initialize", "tools/list"])
+
     # -- the optional groups ----------------------------------------------
     def test_input_and_script_tools_need_their_group(self):
         client = self.start(extra="input")
