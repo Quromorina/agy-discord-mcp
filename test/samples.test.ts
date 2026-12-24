@@ -44,8 +44,16 @@ describe('runner/settings.example.json', () => {
       'command(mkdir)',
       'command(fetch-page)',
       'command(gh-broker)',
+      'command(send-shot)',
+      'execute_url(*)',
     ])
     expect(settings.permissions.allow.filter((entry: string) => /\bgit\b/.test(entry))).toEqual([])
+  })
+
+  it('copies screenshots with send-shot only, not with a general file command', () => {
+    const allow: string[] = settings.permissions.allow
+    expect(allow.filter(entry => /\((cp|mv|ln|dd|install|rsync|tee|sh|bash)\b/.test(entry))).toEqual([])
+    expect(allow.filter(entry => /^write_file\(/.test(entry))).toEqual([])
   })
 
   it('allows the Chrome MCP tools one by one, and only the ones that look at a page', () => {
@@ -76,7 +84,9 @@ describe('runner/settings.example.json', () => {
 
   it('does not allow push, bare git, or wildcards, and registers no MCP server', () => {
     const allow: string[] = settings.permissions.allow
-    expect(allow.filter(entry => /push|\*|regex:/.test(entry))).toEqual([])
+    // The one wildcard is what agy asks for before an MCP tool opens a page
+    // (see "Which tools get through" in README.md). No command or MCP tool has one.
+    expect(allow.filter(entry => /push|\*|regex:/.test(entry))).toEqual(['execute_url(*)'])
     expect(allow).not.toContain('command(git)')
     expect(settings.permissions.deny).toContain('command(git push)')
     expect(settings.mcpServers).toBeUndefined()
@@ -111,6 +121,17 @@ describe('runner/Dockerfile', () => {
     expect(dockerfile.indexOf('/usr/local/bin/chrome-mcp')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
     expect(read('runner', 'chrome_mcp.py').split('\n')[0]).toBe('#!/usr/bin/python3 -I')
     expect(dockerfile).not.toMatch(/chromium|google-chrome|nodejs|npm |npx|chrome-devtools-mcp/)
+  })
+
+  it('installs send-shot the same way, with fixed places and no request id of its own', () => {
+    expect(dockerfile).toContain('COPY --chown=root:root --chmod=0755 send_shot.py /usr/local/bin/send-shot')
+    expect(dockerfile.indexOf('/usr/local/bin/send-shot')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
+    const script = read('runner', 'send_shot.py')
+    expect(script.split('\n')[0]).toBe('#!/usr/bin/python3 -I')
+    // Nothing from the environment or the arguments chooses a folder.
+    expect(script).not.toMatch(/environ|getenv|argparse|subprocess/)
+    expect(script).toContain('SHOTS_DIR = "/chrome-shots"')
+    expect(script).toContain('WORKDIR = "/work"')
   })
 })
 

@@ -66,6 +66,15 @@ RUN mkdir -p /run/agy-chrome /chrome-shots && chmod 1777 /run/agy-chrome \
  && test "$(head -n 1 /usr/local/bin/chrome-mcp)" = "#!/usr/bin/python3 -I" \
  && { /usr/local/bin/chrome-mcp --help 2>&1 || true; } | grep -q "usage: chrome-mcp"
 
+# send-shot: the one way a screenshot gets from /chrome-shots (read-only, and
+# outside agy's work folder) into the outbox folder of the request that is
+# running (see send_shot.py). It takes file names only, asks the runner which
+# request that is, and creates files without ever replacing one.
+COPY --chown=root:root --chmod=0755 send_shot.py /usr/local/bin/send-shot
+RUN test "$(stat -c '%U:%G %a' /usr/local/bin/send-shot)" = "root:root 755" \
+ && test "$(head -n 1 /usr/local/bin/send-shot)" = "#!/usr/bin/python3 -I" \
+ && { /usr/local/bin/send-shot 2>&1 || true; } | grep -q "usage: send-shot"
+
 USER agy
 ENV HOME=/home/agy
 WORKDIR /work

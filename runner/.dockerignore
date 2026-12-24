@@ -2,5 +2,6 @@ test_server.py
 test_fetch_page.py
 test_gh_broker.py
 test_mcp_allow.py
+test_send_shot.py
 settings.example.json
 __pycache__
