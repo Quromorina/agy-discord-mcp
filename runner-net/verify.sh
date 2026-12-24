@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Checks, against real containers, that the runner cannot reach private
-# addresses, that fetch-page is installed the way the README says, and that
-# the GitHub broker keeps its token to itself (GitHub is never contacted).
+# addresses, that fetch-page is installed the way the README says, that
+# the GitHub broker keeps its token to itself (GitHub is never contacted),
+# and that Chrome in agy-chrome opens a public page for the runner, refuses
+# what it must and cannot reach a private address either.
 #
 #   bash runner-net/verify.sh
 #

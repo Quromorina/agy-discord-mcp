@@ -23,21 +23,17 @@ jobs:
       - run: npm run test:runner
       - run: npm run build
 
-  # Builds the two runner images and checks them as running containers: the
-  # egress rules, the relay path, and how fetch-page is installed. agy is
-  # installed in the image but never run, so no login is involved.
+  # Builds the runner, broker and Chrome images and checks them as running
+  # containers: the egress rules, the relay path, how fetch-page is installed,
+  # and Chrome behind its socket (it opens https://example.com/). No agy
+  # conversation is run, so no login is involved.
   runner-containers:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        # Temporary, to find the figure: removed again before this is ready.
-        memory-mb: [128, 192, 256, 768]
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config --quiet
       # Strict: a check that had to be skipped fails the job.
-      - run: VERIFY_STRICT=1 VERIFY_CHROME_MEMORY_MB=${{ matrix.memory-mb }} bash runner-net/verify.sh
+      - run: VERIFY_STRICT=1 bash runner-net/verify.sh
 
   test-windows:
     runs-on: windows-latest
