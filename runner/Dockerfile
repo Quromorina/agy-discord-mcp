@@ -52,6 +52,20 @@ RUN mkdir -p /run/agy-github && chmod 1777 /run/agy-github \
  && test "$(head -n 1 /usr/local/bin/gh-broker)" = "#!/usr/bin/python3 -I" \
  && { /usr/local/bin/gh-broker 2>&1 || true; } | grep -q "usage: gh-broker"
 
+# chrome-mcp: what agy starts as its "chrome-devtools" MCP server (see
+# chrome_mcp.py). There is no browser here: it is a pipe to the socket of the
+# agy-chrome container in /run/agy-chrome, which compose mounts read-only.
+# Without that container the folder is empty and the command ends with
+# "chrome_off". /chrome-shots is where that container's screenshots appear
+# (read-only here); it belongs to uid 1000 so that the volume, whichever
+# container creates it, is writable by the other side's uid 1000.
+COPY --chown=root:root --chmod=0755 chrome_mcp.py /usr/local/bin/chrome-mcp
+RUN mkdir -p /run/agy-chrome /chrome-shots && chmod 1777 /run/agy-chrome \
+ && chown agy:agy /chrome-shots && chmod 0755 /chrome-shots \
+ && test "$(stat -c '%U:%G %a' /usr/local/bin/chrome-mcp)" = "root:root 755" \
+ && test "$(head -n 1 /usr/local/bin/chrome-mcp)" = "#!/usr/bin/python3 -I" \
+ && { /usr/local/bin/chrome-mcp --help 2>&1 || true; } | grep -q "usage: chrome-mcp"
+
 USER agy
 ENV HOME=/home/agy
 WORKDIR /work
