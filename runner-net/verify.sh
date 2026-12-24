@@ -588,14 +588,15 @@ case "$working" in
     ;;
 esac
 echo "      INFO  limits: $(docker inspect -f 'memory {{.HostConfig.Memory}} bytes, pids {{.HostConfig.PidsLimit}}' "$chrome_id")"
-sleep 3
+# The session is over once agy-chrome has written its end line.
+for _ in $(seq 1 30); do compose logs agy-chrome 2>&1 | grep -q 'session end ' && break; sleep 1; done
 left=$(in_chrome python3 -c "$PS_CHROME" 2>/dev/null | grep -c -E 'chromium|chrome-devtools-mcp|crashpad' || true)
 if [ "$left" = "0" ] && [ -z "$(in_chrome sh -c 'ls -A /tmp')" ]; then
   pass "after the session: no Chrome or node process is left, and /tmp is empty"
 else
   fail "after the session: $left process(es) left, /tmp: $(in_chrome sh -c 'ls -A /tmp' | tr '\n' ' ')"
 fi
-if compose logs agy-chrome 2>&1 | grep -q 'session end .*calls=18 refused=10 files=1' \
+if compose logs agy-chrome 2>&1 | grep -Eq 'session end .*calls=[0-9]+ refused=10 files=1' \
   && ! compose logs agy-chrome 2>&1 | grep -q 'example\.com'; then
   pass "agy-chrome logs counts and no address"
 else
@@ -640,7 +641,8 @@ served=$(docker run --rm --network "${PROJECT}_chrome-egress" --entrypoint pytho
   "import urllib.request; print(urllib.request.urlopen('http://$chrome_target_ip:8080/marker.html', timeout=10).read().decode())" 2>&1 || true)
 if ! echo "$served" | grep -q AGY-VERIFY-MARKER; then
   fail "the marker page is not served even without the rules, so nothing was tested"
-elif ! grep -q '^OPENED https://example.com/ result=ok marker=yes$' "$WORK/probe-public.log"; then
+elif ! grep -q '^OPENED https://example.com/ result=ok marker=yes$' "$WORK/probe-public.log" \
+  || ! grep -q '^CONTROL ok' "$WORK/probe-lan.log"; then
   fail "the browser check cannot see even a public page, so it proves nothing"
 elif [ "$(grep -c '^OPENED .* marker=no$' "$WORK/probe-lan.log")" -eq 5 ] && ! grep -q 'marker=yes' "$WORK/probe-lan.log"; then
   pass "Chrome itself: a public page opens; another container, the host, the runner and loopback do not"

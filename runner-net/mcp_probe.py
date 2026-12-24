@@ -156,7 +156,14 @@ def scenario_main(hold_seconds):
         "pageId": page, "type": "url", "url": "https://example.com/agy-verify-no-such-page", "timeout": 60000,
     })
     print("OPEN_MISSING %s %s" % ("error" if is_error else "ok", short(text)))
-    is_error, text, _ = mcp.call("list_console_messages", {"pageId": page})
+    # The message can arrive just before or just after the navigation is
+    # counted as done, so messages of earlier navigations are asked for too,
+    # and the question is repeated for a few seconds.
+    for _ in range(10):
+        is_error, text, _ = mcp.call("list_console_messages", {"pageId": page, "includePreservedMessages": True})
+        if is_error or "404" in text:
+            break
+        time.sleep(1)
     print("CONSOLE %s has_404=%s %s" % ("error" if is_error else "ok", "yes" if "404" in text else "no", short(text)))
 
     for name, arguments in (
@@ -185,6 +192,10 @@ def scenario_main(hold_seconds):
 def scenario_open(marker, urls):
     mcp = Mcp()
     mcp.start()
+    # In the same session, first that this way of looking can see a page at all.
+    is_error, text, _ = mcp.call("new_page", {"url": "https://example.com/", "timeout": 60000})
+    _, snapshot, _ = mcp.call("take_snapshot", {"pageId": mcp.page_id("example.com")})
+    print("CONTROL %s %s" % ("ok" if not is_error and "Example Domain" in snapshot else "failed", short(text)))
     for url in urls:
         is_error, text, _ = mcp.call("new_page", {"url": url, "timeout": 15000})
         seen = text

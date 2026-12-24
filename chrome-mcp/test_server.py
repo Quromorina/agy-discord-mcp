@@ -139,6 +139,8 @@ class FrontTest(unittest.TestCase):
             }
         )
         self.assertFalse(config.sweep)
+        self.assertEqual(config.busy_wait_sec, 15)
+        config.busy_wait_sec = 0.3
         self.real_command = config.command
         config.command = [sys.executable, self.fake]
         return config
@@ -475,9 +477,8 @@ class FrontTest(unittest.TestCase):
         client.call("evaluate_script", {"function": "SECRET-SCRIPT"})
         client.call("take_screenshot", {"pageId": 1, "filePath": self.shots + "/a.png"})
         client.close()
-        self.wait_for(lambda: any("session end" in line for line in self.logs), "no end line")
+        self.wait_for(lambda: any("calls=3 refused=1 files=1" in line for line in self.logs), "no end line")
         joined = "\n".join(self.logs)
-        self.assertIn("calls=3 refused=1 files=1", joined)
         for text in ("secret-site", "SECRET", "a.png", "https://"):
             self.assertNotIn(text, joined)
 

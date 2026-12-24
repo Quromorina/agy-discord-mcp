@@ -55,6 +55,7 @@ CHROME_PATH = "/usr/bin/chromium"
 MAX_CLIENT_LINE = 1024 * 1024
 MAX_SERVER_LINE = 48 * 1024 * 1024
 SESSION_MAX_SEC = 15 * 60
+BUSY_WAIT_SEC = 15
 KILL_GRACE_SEC = 2.0
 MAX_SHOTS_PER_SESSION = 20
 MAX_SHOTS_KEPT = 200
@@ -114,6 +115,7 @@ class Config:
         self.shots_dir = env.get("CHROME_MCP_SHOTS_DIR", SHOTS_DIR).rstrip("/")
         self.tmp_root = env.get("CHROME_MCP_TMP", TMP_ROOT)
         self.session_max_sec = SESSION_MAX_SEC
+        self.busy_wait_sec = BUSY_WAIT_SEC
         extra = (env.get("CHROME_MCP_EXTRA") or "").replace(",", " ").split()
         unknown = [name for name in extra if name not in EXTRA_TOOLS]
         if unknown:
@@ -360,7 +362,9 @@ class Session:
     def start_child(self):
         if self.proc is not None:
             return True
-        if not self.slot.acquire(blocking=False):
+        # The session before this one may still be cleaning up (a few seconds
+        # at most); a second live session is what this wait does not outlast.
+        if not self.slot.acquire(timeout=self.config.busy_wait_sec):
             log("session refused: busy")
             return False
         self.has_slot = True
@@ -449,13 +453,19 @@ class Session:
                     os.kill(-1, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
-            if self.dir:
+            # A process that is being killed may still write for a moment.
+            for _ in range(25):
+                if not self.dir:
+                    break
                 shutil.rmtree(self.dir, ignore_errors=True)
+                if not os.path.lexists(self.dir):
+                    break
+                time.sleep(0.2)
+            self.slot.release()
             log(
                 "session end seconds=%.1f calls=%d refused=%d files=%d"
                 % (time.monotonic() - self.started, self.calls, self.refused, self.shots)
             )
-            self.slot.release()
 
 
 def listen(config):
