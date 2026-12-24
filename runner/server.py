@@ -13,7 +13,10 @@ Design rules:
   settings.json.
 - Nothing from agy's stdout/stderr is logged or returned on failure. Callers
   and logs see the failure kind only.
-- If an MCP server is configured for agy, the run is refused.
+- If an MCP server is configured for agy, the run is refused, unless that
+  server is named in AGY_MCP_ALLOW and its entry starts exactly the command
+  this file knows for that name (see KNOWN_MCP_SERVERS). Nothing is allowed
+  by default.
 - Attachments from the bridge are paths inside the read-only inbox volume;
   only the one message folder they live in is added to agy's workspace.
 - Files agy wants to send back must be regular files directly inside
@@ -56,6 +59,46 @@ TEXT_EXTENSIONS = ("txt", "md", "json", "csv", "tsv", "log", "py", "ts", "js", "
 # Flags that would approve tool calls without asking. Never built by this
 # file; checked anyway so a future edit cannot add one silently.
 FORBIDDEN_FLAGS = ("--dangerously-skip-permissions", "--yolo", "--approval-mode")
+# The MCP servers a run may have, by the name agy knows them under. An entry
+# passes only when "command" and "args" are exactly these; a URL, a working
+# directory, environment variables, headers or anything else in it does not.
+# Which of these names are in use is chosen with AGY_MCP_ALLOW (default: none).
+KNOWN_MCP_SERVERS = {
+    # No browser in this container: the command is a pipe to the agy-chrome
+    # container's socket (see chrome_mcp.py and chrome-mcp/server.py).
+    "chrome-devtools": {"command": "/usr/local/bin/chrome-mcp", "args": []},
+}
+MAX_MCP_TIMEOUT_SEC = 600
+
+
+def mcp_entry_allowed(allowed_names, name, entry):
+    """True only for an allowed name whose entry starts the known command.
+
+    Besides "command" and "args", an entry may carry settings that can only
+    take something away: disabled, enabledTools, disabledTools, a bounded
+    timeoutSeconds, and an empty env.
+    """
+    known = KNOWN_MCP_SERVERS.get(name) if name in allowed_names else None
+    if known is None or not isinstance(entry, dict):
+        return False
+    if entry.get("command") != known["command"] or entry.get("args", []) != known["args"]:
+        return False
+    for key, value in entry.items():
+        if key in ("command", "args"):
+            continue
+        if key == "disabled":
+            ok = isinstance(value, bool)
+        elif key in ("enabledTools", "disabledTools"):
+            ok = isinstance(value, list) and all(isinstance(item, str) for item in value)
+        elif key == "timeoutSeconds":
+            ok = isinstance(value, int) and not isinstance(value, bool) and 0 < value <= MAX_MCP_TIMEOUT_SEC
+        elif key == "env":
+            ok = value == {}
+        else:
+            ok = False
+        if not ok:
+            return False
+    return True
 
 
 class Config:
@@ -80,11 +123,20 @@ class Config:
             for name in ("AGY_GIT_AUTHOR_NAME", "AGY_GIT_AUTHOR_EMAIL")
             if (env.get(name) or "").strip()
         }
+        # MCP servers a run may have: names from KNOWN_MCP_SERVERS, separated
+        # by spaces or commas. Empty (the default) allows none.
+        self.mcp_allow = frozenset((env.get("AGY_MCP_ALLOW") or "").replace(",", " ").split())
+        if self.mcp_allow - set(KNOWN_MCP_SERVERS):
+            raise ValueError("AGY_MCP_ALLOW names an MCP server this runner does not know")
         base = os.path.join(home, ".gemini")
         self.settings_files = [
             os.path.join(base, "settings.json"),
             os.path.join(base, "antigravity-cli", "settings.json"),
             os.path.join(base, "antigravity-cli", "mcp_config.json"),
+            # Where agy's documentation puts MCP servers: one file for the
+            # user, one for the workspace (the work folder agy runs in).
+            os.path.join(base, "config", "mcp_config.json"),
+            os.path.join(self.workdir, ".agents", "mcp_config.json"),
         ]
         if self.model and not MODEL_NAME.match(self.model):
             raise ValueError("AGY_MODEL has unexpected characters")
@@ -141,8 +193,14 @@ def settings_problem(config):
             return "settings_invalid"
         if not isinstance(data, dict):
             return "settings_invalid"
-        if data.get("mcpServers"):
+        servers = data.get("mcpServers")
+        if not servers:
+            continue
+        if not isinstance(servers, dict):
             return "mcp_configured"
+        for name, entry in servers.items():
+            if not mcp_entry_allowed(config.mcp_allow, name, entry):
+                return "mcp_configured"
     return None
 
 

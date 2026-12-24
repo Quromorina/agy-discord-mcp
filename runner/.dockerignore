@@ -1,5 +1,6 @@
 test_server.py
 test_fetch_page.py
 test_gh_broker.py
+test_mcp_allow.py
 settings.example.json
 __pycache__

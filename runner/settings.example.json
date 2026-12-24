@@ -6,7 +6,19 @@
       "command(cat)",
       "command(mkdir)",
       "command(fetch-page)",
-      "command(gh-broker)"
+      "command(gh-broker)",
+      "mcp(chrome-devtools/list_pages)",
+      "mcp(chrome-devtools/new_page)",
+      "mcp(chrome-devtools/navigate_page)",
+      "mcp(chrome-devtools/select_page)",
+      "mcp(chrome-devtools/close_page)",
+      "mcp(chrome-devtools/wait_for)",
+      "mcp(chrome-devtools/take_snapshot)",
+      "mcp(chrome-devtools/take_screenshot)",
+      "mcp(chrome-devtools/list_console_messages)",
+      "mcp(chrome-devtools/get_console_message)",
+      "mcp(chrome-devtools/list_network_requests)",
+      "mcp(chrome-devtools/get_network_request)"
     ],
     "deny": [
       "command(git push)",

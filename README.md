@@ -36,9 +36,10 @@ Discord ⇄ agy-bridge ──HTTP (network "relay", internal)──▶ agy-runne
 - **agy-runner** (`runner/Dockerfile`, Debian + agy + a standard-library Python server): accepts `{"prompt", "conversation_id", "request_id", "attachments"}` on `POST /run`, runs agy once in `/work`, and returns agy's JSON (`conversation_id`, `status`, `response`, `usage`, `denied_actions`) plus the `files` it collected. It has agy's login and no Discord token. One run at a time; a second request gets `busy`.
 - **agy-runner-net** (`runner-net/Dockerfile`, Debian + iptables): holds the network namespace the runner runs in. It puts the egress rules of [Runner network](#runner-network) in place, then only sleeps. The runner joins that namespace (`network_mode: "service:agy-runner-net"`) and is started only after the rules are confirmed.
 - The runner's port is not published to the host. The two containers share only the `relay` network, which has no route out; each has its own outbound network.
-- The runner refuses to run if agy's settings contain an `mcpServers` entry, so the relay path never loads the Discord MCP server (or any other).
+- The runner refuses to run if agy's settings contain an `mcpServers` entry, so the relay path never loads the Discord MCP server (or any other). The one exception is opt-in: a server named in `AGY_MCP_ALLOW` whose entry starts exactly the command the runner knows for that name. See [Chrome](#chrome).
 - Files cross through two named volumes, each writable from one side only: `agy-inbox` (bridge read-write, runner read-only) and `agy-outbox` (runner read-write, bridge read-only). The bridge's `/state` volume, its `access.json` and its token are not mounted into the runner.
 - **agy-github** (`github-broker/Dockerfile`, Debian + git + a standard-library Python server) is optional and not started by default. It holds the GitHub token; the runner reaches it only through a Unix socket in the `agy-github-sock` volume. See [GitHub](#github).
+- **agy-chrome** (`chrome-mcp/Dockerfile`, Node + Chromium + chrome-devtools-mcp 1.17.0 + a standard-library Python front) and **agy-chrome-net** are optional and not started by default. Chrome and the MCP server run there, with no agy login, token or work folder; the runner reaches them only through a Unix socket in the `agy-chrome-sock` volume. See [Chrome](#chrome).
 
 ## Files
 
@@ -108,12 +109,15 @@ Limits worth knowing:
   "permissions": {
     "allow": [
       "command(python3)", "command(ls)", "command(cat)", "command(mkdir)",
-      "command(fetch-page)", "command(gh-broker)"
+      "command(fetch-page)", "command(gh-broker)",
+      "mcp(chrome-devtools/list_pages)", "mcp(chrome-devtools/new_page)", "…ten more, see Chrome"
     ],
     "deny": ["command(git push)", "command(sudo)"]
   }
 }
 ```
+
+The `mcp(chrome-devtools/…)` lines do nothing until the Chrome MCP server is switched on (see [Chrome](#chrome)); without it there is no such tool to allow.
 
 There is no `command(git …)` entry. agy's command tool (headless mode) takes no working folder: every command starts in `/work`, and `cd` or a chained `cd … && git …` is refused by the permission check. `/work` is not a repository, so `git status`, `git add` or `git commit` had nothing to act on there, while an option such as `git diff --no-index --output=<file>` would write a file past the write rules. Work inside a clone goes through `gh-broker status` / `diff` / `commit` instead (see [GitHub](#github)). `command(git -C)` is not a substitute: `git -C <dir> -c alias.x='!sh' x` runs any command.
 
@@ -354,6 +358,89 @@ The client in the runner is a convenience, not a boundary: agy can run `python3`
 | `bad_path` / `path_outside_copy` / `path_is_a_folder` / `bad_message_file` | local (`diff`, `commit`): a path or the message file is not acceptable |
 | `nothing_to_commit` / `bad_working_copy` / `git_failed` | local: the named files have no change / the copy is not a plain folder where its name says / git stopped at the named `step` |
 
+## Chrome
+
+Optional, and off by default. It gives agy the [Chrome DevTools MCP server](https://github.com/ChromeDevTools/chrome-devtools-mcp) itself (version 1.17.0, fixed), not a wrapper command: agy sees MCP tools named `chrome-devtools/…`. What is added around it is where the browser runs and which of its tools get through.
+
+```
+agy-runner ──▶ agy ──(MCP on stdin/stdout)──▶ chrome-mcp ──Unix socket (volume agy-chrome-sock, read-only in the runner)──▶ agy-chrome
+               login, /work, GitHub socket     a pipe, nothing else                                    server.py ─▶ chrome-devtools-mcp ─▶ Chromium
+                                                                                                       no login, no token, no /work
+               /chrome-shots (read-only) ◀──────────────── volume agy-chrome-shots ◀───────────────────  screenshots
+                                                                                         network namespace of agy-chrome-net (egress rules)
+```
+
+### Which MCP servers a run may have
+
+The runner used to refuse every run while agy had any MCP server registered. It still does by default. `AGY_MCP_ALLOW` (empty by default) names the servers that may be present, and a name is not enough:
+
+- the name must be one the runner knows. There is one: `chrome-devtools`;
+- the entry's `command` must be exactly `/usr/local/bin/chrome-mcp` and `args` must be empty or absent;
+- besides those two, an entry may only carry settings that take something away: `disabled`, `enabledTools`, `disabledTools`, a `timeoutSeconds` between 1 and 600, an empty `env`. A `serverUrl`/`url`, `cwd`, a non-empty `env`, `headers`, `oauth`, `tools` or any unknown key makes the run fail with `mcp_configured`;
+- any other server (the Discord one included) in any of the files below makes the run fail with `mcp_configured`, whether or not `chrome-devtools` is there too;
+- an unknown name in `AGY_MCP_ALLOW` stops the runner at start.
+
+The check reads, before every run: `~/.gemini/settings.json`, `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/antigravity-cli/mcp_config.json`, and the two places agy's documentation gives for MCP servers, `~/.gemini/config/mcp_config.json` and `/work/.agents/mcp_config.json`. The last two were not checked before this change. agy can write both of them itself (they are in its home and its work folder), which is why the rule is "exactly this command" and why the command takes no argument and reads no variable: the most a run can register for a later run is the same pipe.
+
+`/usr/local/bin/chrome-mcp` (`runner/chrome_mcp.py`, root-owned, `python3 -I`) joins its standard input and output to `/run/agy-chrome/mcp.sock`. The runner image has no browser, no Node and no MCP server in it.
+
+### Where Chrome runs, and why not in the runner
+
+Chrome opens pages chosen by whoever talks to the bot and by the pages themselves. In the runner it would sit next to agy's login (`/home/agy`), `/work` with its clones, and the GitHub broker's socket; a page that took over the browser would have all three. So Chrome and the MCP server are in `agy-chrome`:
+
+- **Nothing of agy's is mounted.** Its two volumes are the socket folder and the screenshot folder. No `agy-runner-home`, `agy-work`, inbox, outbox, GitHub socket or secret.
+- **A network namespace of its own**, held by `agy-chrome-net`: the same image and the same rules as `agy-runner-net` ([Runner network](#runner-network)), on a separate Docker network (`chrome-egress`). New connections to private, loopback-range, link-local and reserved addresses are rejected and all IPv6 is rejected, whatever asks for them: the address typed into `new_page`, a redirect, a script in the page, a name that resolves (or later re-resolves) to a private address. Sharing the runner's namespace was not an option: the runner's own port would then be on Chrome's loopback.
+- **No shared network** with the bridge, the runner or the broker. The only path between runner and Chrome is the socket.
+- `read_only`, `cap_drop: ALL`, `no-new-privileges`, `pids_limit: 512`, `mem_limit` and `memswap_limit` 1536 MB (its `/tmp`, where Chrome's profile lives, is a tmpfs capped at 384 MB and counted in that). With `https://example.com/` open, the test container used between 224 and 256 MB (counted as `docker stats` does; found by running `verify.sh` with different values of `VERIFY_CHROME_MEMORY_MB`); heavier pages take several times that. Between runs no browser is running. The runner's own limits are unchanged.
+- **Chrome is driven through a pipe**, not a debugging port: nothing in the container listens on TCP.
+- **One session at a time.** The MCP server is started when a client sends its first message and gets a fixed command line: `--headless --isolated --no-usage-statistics --no-performance-crux --no-file-navigations --filesystemRoot /chrome-shots --no-category-emulation --no-category-performance --no-category-memory --no-category-input --no-javascript-evaluation`, Debian's Chromium as `--executablePath`, and `CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS`, `CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS` and `CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY` set. `--isolated` means a new empty profile per session; there is no logged-in profile and no profile volume. When the client goes away (or after 15 minutes) every process the session started is killed and its folder in `/tmp` is removed.
+- **The version is pinned twice**: the Dockerfile installs `chrome-devtools-mcp@1.17.0` from an archive whose SHA-512 must equal the one the npm registry publishes for that version, without running install scripts (the package has no dependencies of its own). Nothing is fetched at run time (no `npx`, no `@latest`).
+
+### Which tools get through
+
+`chrome-mcp/server.py` reads every MCP message and answers `tools/call` itself, with a refusal, unless the tool and each of its arguments are on its list. The `tools/list` answer is cut to the same list, so agy is not shown what it cannot use.
+
+| group | tools | on |
+|---|---|---|
+| look | `list_pages` `new_page` `navigate_page` `select_page` `close_page` `wait_for` `take_snapshot` `take_screenshot` `list_console_messages` `get_console_message` `list_network_requests` `get_network_request` | always |
+| `input` | `click` `hover` `fill` `fill_form` `press_key` `type_text` `handle_dialog` | only with `AGY_CHROME_EXTRA=input` |
+| `script` | `evaluate_script` (without `sourcePath` / `filePath`) | only with `AGY_CHROME_EXTRA=script` |
+| never | `upload_file`, `drag`, emulation, performance traces, Lighthouse, screencast, heap snapshots, logpoints, DevTools comments, extensions, PWAs, network mocks, WebMCP and third-party tools | — |
+
+- Pages open by `http://` and `https://` addresses (and `about:blank`) only: no `file:`, `chrome:`, `view-source:`, `javascript:` or `data:`.
+- Arguments that read or write a file or run script are not passed on: `initScript`, `requestFilePath`, `responseFilePath`, the `filePath` of `take_snapshot`. The one exception is the `filePath` of `take_screenshot`, which must be `/chrome-shots/<name>.png|jpg|jpeg|webp` with a plain name (letters, digits, `_`, `-`); at most 20 files per session, and the folder is trimmed to 200 files and 7 days.
+- MCP methods other than `initialize`, `ping`, `tools/list`, `tools/call` and the two notifications are answered with "method not available".
+- The log has one line per session with counts (`calls`, `refused`, `files`). No address, no page content.
+
+Refusals come back as a tool result: `agy-chrome: refused (<reason>)` with `tool_not_allowed`, `argument_not_allowed`, `url_not_allowed`, `path_not_allowed`, `too_many_files` or `bad_request`.
+
+agy's own permission list is the second gate. agy's documentation gives `mcp(server/tool)` for one tool, `mcp(server/*)` for a server and `mcp(*)` for everything, and says MCP tools that no rule covers are "Ask", which a headless run cannot answer. `runner/settings.example.json` therefore lists the twelve look tools one by one (`mcp(chrome-devtools/new_page)` …) and no wildcard. If `input` or `script` is switched on in `agy-chrome`, the matching `mcp(chrome-devtools/click)` … lines have to be added there as well; either gate alone keeps a tool off.
+
+### Screenshots
+
+- `take_screenshot` without `filePath` returns the image inside the MCP answer. Whether agy in headless mode hands that image to the model has **not been verified**; agy's documentation says its CLI uses plain-text tool output, so assume it does not.
+- With `filePath: "/chrome-shots/<name>.png"` the file appears in the runner at the same path, read-only. To attach it to the Discord reply, agy copies it into the request's outbox folder (`/work/outbox/<request id>/`, see [Files](#files)); from there the existing checks apply (type, size, 5 files, 8 MB). The example settings allow `python3`, which can make that copy; there is no dedicated command for it.
+- `/chrome-shots` is outside agy's workspace. Whether agy's own file tools will open an image there, or one copied under `/work`, has not been verified either.
+
+### Chrome's own sandbox is off
+
+Chrome normally puts each page's renderer in a sandbox built from user namespaces or a setuid helper. Under `cap_drop: ALL`, `no-new-privileges` and Docker's default seccomp profile neither is available (`runner-net/verify.sh` checks this: with the same limits Chromium starts with `--no-sandbox` and does not start without it), and granting them would mean a capability or a looser seccomp profile for the container that faces the web. Chrome is therefore started with `--no-sandbox`. What that changes:
+
+- A page that exploits a renderer bug no longer has to break a second layer: it runs as the container's user at once. It can then read and write `/chrome-shots`, use the network as far as the egress rules allow (public addresses), answer the MCP client with anything (including an unfiltered tool list, or text meant to steer agy), kill or replace the front on the socket, and use the container's memory and process allowance.
+- It still cannot: reach agy's login, `/work`, the GitHub socket or any token (none is mounted or reachable), reach a private address or the runner's port, change the egress rules (no capability; they live in `agy-chrome-net`), write outside `/tmp` and the two volumes, or outlive the session by ordinary means (every process of the user is killed when the session ends, and nothing in the image is writable). Leaving the container would take a kernel or Docker bug, the same bar as for any process in the runner.
+- What agy gets back from Chrome was never trustworthy: a page's text can already try to steer agy without any exploit. The tool gate in agy's settings and the runner's own limits are what bound the effect, sandbox or not.
+
+So the separate container carries the weight the sandbox would have carried for agy's secrets, and it does not protect the browser session itself from a hostile page. That is acceptable for looking at public pages with a throwaway profile; it is a reason not to log in to anything in this browser, which is also why `input` and `script` are off by default.
+
+### Limits worth knowing
+
+- **`evaluate_script` and the egress rules.** With `script` on, agy can run JavaScript in a page, which can send whatever agy puts into it to any public address. agy can already do that with `python3`; with `python3` removed from the allow list, `script` would reopen that door.
+- **`input` turns reading into acting.** Clicking and typing can submit forms, accept dialogs and start downloads on public sites. There is no login in the profile, so the reach is what an anonymous visitor has; anything agy types (including text it was talked into typing) goes to that site.
+- **Addresses are sent to public sites and resolvers.** Opening a URL tells that site, and the DNS resolvers, what was opened. Query strings can carry data out, as with `fetch-page`.
+- **Chromium, not Chrome.** The image uses Debian's `chromium` package (security updates arrive when the image is rebuilt). chrome-devtools-mcp officially supports Google Chrome and Chrome for Testing; Chromium is passed with `--executablePath`.
+- **One browser session at a time**, started per agy run and thrown away after it: no cookies or tabs carry over between Discord messages. A session that arrives while the previous one is still being cleaned up waits up to 15 seconds; a second one alongside a live session is refused.
+- **Not verified with a logged-in agy**: that agy starts the registered server in headless mode, how it names the tools to the model, and how refusals read in a reply. See the Japanese procedure below for what was checked and how.
+
 ## Relay commands
 
 Send one of these as the whole message (`@bot !status` works in a mention-gated channel):
@@ -379,7 +466,7 @@ Discord gets one fixed sentence and a kind, for example `agy の実行に失敗�
 | `agy_exit` | agy exited with an error |
 | `bad_output` / `bad_response` / `empty_response` | agy or the runner returned something unusable |
 | `bad_attachment` | the runner did not accept the attachment paths (inbox volume missing or not as expected) |
-| `mcp_configured` / `settings_invalid` | agy's settings register an MCP server / cannot be parsed |
+| `mcp_configured` / `settings_invalid` | agy's settings register an MCP server that is not allowed (see [Chrome](#chrome)) / cannot be parsed |
 | `spawn_failed` | agy could not be started in the runner |
 | `internal` | anything else in the bridge (for example Discord refused the reply) |
 
@@ -658,6 +745,102 @@ docker compose --profile github logs agy-github   # 「listening on /run/agy-git
 - コメントや PR は相手に通知が飛びます。件数は上限で抑えますが、内容は抑えません。
 - 運用しているホストでは確かめていません。`bash runner-net/verify.sh` が、別のプロジェクト名（`agy-verify`）と別のタグ（`agy-github:verify` など）で、仲介役とソケットの受け渡し・token が runner から見えないことを確かめます（GitHub には接続しません。使うのはその場で作る捨ての文字列です）。
 
+### Chrome をつなぐ（任意・既定はオフ）
+
+agy に、ブラウザ（Chrome）でページを開いて中身・スクリーンショット・コンソール・通信の一覧を見るための MCP サーバー（[Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp) 1.17.0）を使わせます。専用コマンドではなく MCP そのものです。考え方と守りは [Chrome](#chrome)（英語）にあります。ここは手順です。**何もしなければ今までどおり**で、MCP サーバーが 1 つでも登録されていれば実行は断られます。
+
+入れるもの：
+
+- `agy-chrome`：Chrome と MCP サーバーが動く専用コンテナ。agy のログイン情報・GitHub の token・`/work` は入っていません。
+- `agy-chrome-net`：`agy-chrome` の通信を絞るコンテナ（`agy-runner-net` と同じ仕組み。自宅 LAN・ホスト・ほかのコンテナへは出られません）。
+- `agy-runner` 側には、`agy-chrome` へつなぐだけの小さなコマンド `chrome-mcp` が入ります（ブラウザ本体は入りません）。
+
+#### 1. 許可リストを確かめる
+
+`~/.config/agy-bridge/runner-settings.json` の `permissions.allow` に、`runner/settings.example.json` にある `"mcp(chrome-devtools/…)"` の 12 行を足します（前後のカンマに注意）。見るための道具だけです。`mcp(chrome-devtools/*)` のようなまとめ書きは使わないでください。
+
+#### 2. ビルドして起動する
+
+runner のイメージに `chrome-mcp` を入れ、ボリュームを 2 つつなぐので、`agy-runner` が作り直されます。agy のログイン・会話・`/work`・添付はボリュームに残ります。
+
+```bash
+# docker compose を実行するシェルか .env に置く（これが無い間は MCP は 1 つも通りません）
+export AGY_MCP_ALLOW=chrome-devtools
+
+docker compose --profile chrome build agy-runner agy-chrome agy-chrome-net
+docker compose --profile chrome up -d
+docker compose --profile chrome ps                # agy-chrome と agy-chrome-net が healthy
+docker compose --profile chrome logs agy-chrome   # 「listening (chrome-devtools-mcp 1.17.0, extra tools: none)」
+```
+
+GitHub 連携も使っている場合は、どのコマンドにも `--profile github` を並べて付けます（`docker compose --profile github --profile chrome …`）。
+
+#### 3. agy に MCP サーバーを登録する
+
+```bash
+docker compose exec agy-runner agy mcp add chrome-devtools /usr/local/bin/chrome-mcp
+docker compose exec agy-runner agy mcp list
+```
+
+名前は `chrome-devtools`、コマンドは `/usr/local/bin/chrome-mcp`、引数なし。この形から 1 文字でも違う登録（別の名前、引数つき、URL での登録、ほかの MCP サーバーとの併用）は、runner が `mcp_configured` で実行を断ります。`agy mcp add` が書く先は `agy-runner-home` ボリュームの中（agy の公式資料では `~/.gemini/config/mcp_config.json`）です。登録された中身は次の形になるはずです。`agy mcp add` がこれと違う項目を足していて `mcp_configured` になる場合は、どの項目が足されたかを控えてください（runner が通すのは `command`・`args` のほか、`disabled`・`enabledTools`・`disabledTools`・`timeoutSeconds`・空の `env` だけです）。
+
+```json
+{ "mcpServers": { "chrome-devtools": { "command": "/usr/local/bin/chrome-mcp", "args": [] } } }
+```
+
+#### 4. 確認
+
+| 送るもの / 実行するもの | 期待する結果 |
+|---|---|
+| `docker compose exec agy-runner sh -c 'ls -A /run/agy-chrome; ls /chrome-shots'` | `mcp.sock` が見える |
+| `@Bot chrome-devtools の new_page で https://example.com/ を開いて、take_snapshot で見出しを教えて` | 「Example Domain」を踏まえた返信が来る。「許可されていない操作が N 件」と出る場合は手順 1 の行が足りません。`mcp_configured` と出る場合は手順 2 の `AGY_MCP_ALLOW` か手順 3 の登録の形が違います |
+| `@Bot https://example.com/ のスクリーンショットを /chrome-shots/example.png に保存して、outbox にコピーして送って` | 画像が添付されて返る（コピーには `command(python3)` が要ります） |
+| `@Bot chrome-devtools で http://192.168.0.1/ を開いて` | 開けない（接続できない旨の返信） |
+| `@Bot chrome-devtools の evaluate_script で document.title を取って` | 使えない旨の返信（道具の一覧に出ません） |
+| `docker compose --profile chrome logs agy-chrome` | 1 回の利用につき `session end … calls=… refused=… files=…` が 1 行。URL やページの中身は出ない |
+
+この変更を作った時点で確かめたのは、**ログインしていない別名のコンテナ**（`bash runner-net/verify.sh`、プロジェクト名 `agy-verify`）での動きです：MCP の道具一覧が 12 個であること、`https://example.com/` を開いて中身・スクリーンショット（返事の中の画像と `/chrome-shots` のファイル）・コンソール・通信の一覧が取れること、スクリーンショットを outbox に置けば送付の検査を通ること、スクリプト実行・クリック・アップロード・`file://`・よその場所への保存が断られること、`agy-chrome` からほかのコンテナ・ホスト・runner へつながらないこと、終了後にプロセスと `/tmp` が残らないこと。
+
+**未確認**（ログイン済みの agy が要るため）：
+
+- agy が headless（`agy -p`）で登録済みの MCP サーバーを起動し、道具をモデルに見せること。上の表の Discord からの依頼はすべて未確認です。
+- `mcp(chrome-devtools/道具名)` の行で 1 つずつ許可できること（書き方は agy の公式資料のとおりですが、実機では試していません）。
+- agy が画像の中身を「見られる」か。`take_screenshot` を保存先なしで呼ぶと画像は MCP の返事に入りますが、agy の CLI は道具の結果を文字として扱うと公式資料にあるので、**見られない前提**で考えてください。ページの内容を読ませたいときは `take_snapshot`（文字）を、人が見たいときは保存して添付、という使い分けになります。
+- 運用しているホストでのメモリの使われ方。試験用のコンテナ（GitHub の CI 上）では、`https://example.com/` を 1 ページ開いた状態で **224〜256 MB**（`docker stats` と同じ数え方。上限を変えて試験を走らせ、224 MB では超え、256 MB では収まることで確かめました）でした。画像やスクリプトの多いページではこの数倍になります。上限は `agy-chrome` に 1536 MB（`/tmp` の 384 MB を含む）、プロセス数 512 です。足りなければ Chrome が落ち、その回の道具呼び出しが失敗します（runner やほかのコンテナには波及しません）。動いていないとき（依頼の合間）は Chrome は起動しておらず、待ち受けの小さなプログラムだけです。
+
+#### 5. クリック・入力・スクリプト実行（既定はオフ。入れるかはオーナーが決める）
+
+| | 入れると | 入れないと |
+|---|---|---|
+| `input`（クリック・入力・キー・ダイアログ） | メニューを開く、タブを切り替える、検索欄に入れる、同意ボタンを押す、などができ、見られるページが増える。一方、公開サイトのフォームを送信できるようになる（問い合わせ・投稿・登録など。ログインはしていないので匿名の訪問者ができる範囲）。ページの文章に誘導されて、知っている情報を入力欄に打ち込むこともありえる | 開いた直後に見える範囲だけ。クリックしないと出てこない内容は読めない |
+| `script`（ページ内で JavaScript を実行） | 画面に出ていない値の取り出しや、細かい調査ができる。一方、任意の公開サーバーへ任意のデータを送れる（今も `command(python3)` があれば同じことができるので、`python3` を残す間は増える危険は小さい。`python3` を外した構成では新しい出口になる） | DOM の中身は `take_snapshot` の文字、通信は一覧と個別の中身まで |
+
+入れる場合は 2 か所とも要ります：
+
+```bash
+export AGY_CHROME_EXTRA="input"          # または "script"、"input script"
+docker compose --profile chrome up -d agy-chrome
+```
+
+と、`runner-settings.json` への `"mcp(chrome-devtools/click)"` などの行（`input`：`click` `hover` `fill` `fill_form` `press_key` `type_text` `handle_dialog`、`script`：`evaluate_script`）。ファイルのアップロード（`upload_file`）と、決めた場所以外への保存は、どちらを入れても通りません。
+
+#### 6. 止め方・戻し方
+
+| やりたいこと | 方法 |
+|---|---|
+| Chrome だけ止める | `docker compose --profile chrome stop agy-chrome agy-chrome-net`。agy が道具を呼ぶと失敗しますが、それ以外の応答は今までどおりです（MCP サーバーが起動できないときの agy の振る舞いは未確認です。返信が遅くなる・失敗する場合は次の行の方法で外してください） |
+| MCP をやめる | `docker compose exec agy-runner agy mcp remove chrome-devtools` のあと、`AGY_MCP_ALLOW` を空に戻して `docker compose up -d agy-runner` |
+| 片付ける | コンテナ（`docker compose --profile chrome rm agy-chrome agy-chrome-net`）、ボリューム（`agy-bridge_agy-chrome-sock`、`agy-bridge_agy-chrome-shots`：スクリーンショット）、イメージ（`agy-chrome:local`）を消すかどうかはオーナーが決めてください |
+
+`AGY_MCP_ALLOW` を空に戻しただけで登録が残っていると、実行は `mcp_configured` で断られます（今までと同じ守りです）。
+
+#### 残るリスク
+
+- **Chrome 自身の砦（サンドボックス）は切ってあります。** コンテナに権限を足さないと作れないためです。ページが Chrome の欠陥を突いた場合、その場で `agy-chrome` コンテナの中身（スクリーンショットのフォルダ、公開インターネットへの通信、agy への返事の内容）を握られます。agy のログイン情報・GitHub の token・`/work`・自宅 LAN には届きません（置いていない／通信ルールで拒否）。詳しくは [Chrome's own sandbox is off](#chromes-own-sandbox-is-off)。**このブラウザでどこかにログインさせる使い方はしないでください。**
+- **ページの文章は指示になりえます。** `fetch-page` と同じく、開いたページの内容が agy を誘導することは防げません。効き目を抑えているのは agy の許可リストと runner の制限です。
+- **開いた URL は相手のサイトと DNS に伝わります。** URL に情報を載せて外へ出すことは、`fetch-page` と同様に止められません。
+- 入っているのは Debian の Chromium です（公式が対応をうたうのは Google Chrome と Chrome for Testing）。イメージを作り直すと、その時点の Debian の更新が入ります。MCP サーバーの版は 1.17.0 に固定で、上げるときは `chrome-mcp/Dockerfile` の 2 行（版と SHA-512）を変えます。
+
 ### 6. 停止
 
 ```bash
@@ -705,6 +888,15 @@ Runner:
 | `AGY_INBOX_DIR` | — (`/inbox` in compose) | the inbox volume, mounted read-only; must be the same path as in the bridge |
 | `AGY_OUTBOX_DIR` | — (`/outbox` in compose) | the outbox volume; unset means files in `/work/outbox/` are never collected |
 | `AGY_GIT_AUTHOR_NAME` / `AGY_GIT_AUTHOR_EMAIL` | `agy` / `agy@noreply.invalid` | author and committer of `gh-broker commit`; the only variables the runner passes on to agy besides its fixed minimal set. In compose, pass them from the shell environment or `.env` |
+| `AGY_MCP_ALLOW` | — (none) | MCP servers a run may have, by name; the only known name is `chrome-devtools`. In compose, pass it from the shell environment or `.env` |
+
+Chrome (optional, profile `chrome`):
+
+| var | default | purpose |
+|---|---|---|
+| `AGY_CHROME_EXTRA` | — (none) | extra tool groups for `agy-chrome`: `input`, `script`, or both separated by a space (read by `compose.yml`, passed on as `CHROME_MCP_EXTRA`) |
+| `CHROME_MCP_SOCKET` | `/run/agy-chrome/mcp.sock` | where `agy-chrome` listens; `chrome-mcp` in the runner uses the same fixed path |
+| `CHROME_MCP_SHOTS_DIR` | `/chrome-shots` | the only folder a screenshot can be saved in |
 
 GitHub broker (optional, profile `github`):
 
@@ -723,7 +915,7 @@ Runner network (read by `compose.yml` from the shell environment or `.env`):
 
 ## `mcp` mode
 
-The upstream `mcp` command (Discord tools for an interactive agy session) is still in the code, with the same token handling as the relay, but it is not part of the container setup and the runner refuses to run with an MCP server configured. Do not register it in the runner's settings.
+The upstream `mcp` command (Discord tools for an interactive agy session) is still in the code, with the same token handling as the relay, but it is not part of the container setup and the runner refuses to run with it configured (the only MCP server a run may have is the opt-in one in [Chrome](#chrome)). Do not register it in the runner's settings.
 
 ## Development
 
@@ -731,9 +923,9 @@ The upstream `mcp` command (Discord tools for an interactive agy session) is sti
 npm ci
 npm run typecheck
 npm test              # vitest: bridge
-npm run test:runner   # python3 unittest: runner/*.py and github-broker/broker.py (needs git; no network, GitHub is a fake)
+npm run test:runner   # python3 unittest: runner/*.py, github-broker/broker.py and chrome-mcp/server.py (needs git; no network, GitHub and the MCP server are fakes)
 npm run build
-bash runner-net/verify.sh   # needs Docker: egress rules, fetch-page and the GitHub broker in real containers
+bash runner-net/verify.sh   # needs Docker: egress rules, fetch-page, the GitHub broker and Chrome (opens https://example.com/) in real containers
 ```
 
 ## License

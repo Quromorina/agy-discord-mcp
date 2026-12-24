@@ -23,9 +23,10 @@ jobs:
       - run: npm run test:runner
       - run: npm run build
 
-  # Builds the two runner images and checks them as running containers: the
-  # egress rules, the relay path, and how fetch-page is installed. agy is
-  # installed in the image but never run, so no login is involved.
+  # Builds the runner, broker and Chrome images and checks them as running
+  # containers: the egress rules, the relay path, how fetch-page is installed,
+  # and Chrome behind its socket (it opens https://example.com/). No agy
+  # conversation is run, so no login is involved.
   runner-containers:
     runs-on: ubuntu-latest
     steps:

@@ -37,7 +37,7 @@ describe('runner/settings.example.json', () => {
   const settings = JSON.parse(read('runner', 'settings.example.json'))
 
   it('allows only the listed commands, and git only through gh-broker', () => {
-    expect(settings.permissions.allow).toEqual([
+    expect(settings.permissions.allow.filter((entry: string) => !entry.startsWith('mcp('))).toEqual([
       'command(python3)',
       'command(ls)',
       'command(cat)',
@@ -46,6 +46,32 @@ describe('runner/settings.example.json', () => {
       'command(gh-broker)',
     ])
     expect(settings.permissions.allow.filter((entry: string) => /\bgit\b/.test(entry))).toEqual([])
+  })
+
+  it('allows the Chrome MCP tools one by one, and only the ones that look at a page', () => {
+    const mcp: string[] = settings.permissions.allow.filter((entry: string) => entry.startsWith('mcp('))
+    expect(mcp).toEqual(
+      [
+        'list_pages',
+        'new_page',
+        'navigate_page',
+        'select_page',
+        'close_page',
+        'wait_for',
+        'take_snapshot',
+        'take_screenshot',
+        'list_console_messages',
+        'get_console_message',
+        'list_network_requests',
+        'get_network_request',
+      ].map(tool => `mcp(chrome-devtools/${tool})`),
+    )
+    // The same list as the one agy-chrome enforces without the optional groups.
+    const front = read('chrome-mcp', 'server.py')
+    const view = front.slice(front.indexOf('VIEW_TOOLS = {'), front.indexOf('EXTRA_TOOLS = {'))
+    const names = [...view.matchAll(/^ {4}"([a-z_]+)": \(/gm)].map(match => match[1])
+    expect(mcp).toEqual(names.map(tool => `mcp(chrome-devtools/${tool})`))
+    expect(mcp.join(' ')).not.toMatch(/evaluate|click|fill|type_text|press_key|upload|drag|\*/)
   })
 
   it('does not allow push, bare git, or wildcards, and registers no MCP server', () => {
@@ -79,6 +105,13 @@ describe('runner/Dockerfile', () => {
     expect(read('runner', 'gh_broker.py').split('\n')[0]).toBe('#!/usr/bin/python3 -I')
     expect(dockerfile).not.toMatch(/\bgh\b(?!-broker)|credential|GITHUB_TOKEN|GH_TOKEN/)
   })
+
+  it('installs chrome-mcp the same way, and no browser or MCP server', () => {
+    expect(dockerfile).toContain('COPY --chown=root:root --chmod=0755 chrome_mcp.py /usr/local/bin/chrome-mcp')
+    expect(dockerfile.indexOf('/usr/local/bin/chrome-mcp')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
+    expect(read('runner', 'chrome_mcp.py').split('\n')[0]).toBe('#!/usr/bin/python3 -I')
+    expect(dockerfile).not.toMatch(/chromium|google-chrome|nodejs|npm |npx|chrome-devtools-mcp/)
+  })
 })
 
 describe('compose.yml', () => {
@@ -90,7 +123,50 @@ describe('compose.yml', () => {
   const bridge = compose.slice(compose.indexOf('\n  agy-bridge:'), compose.indexOf('\n  agy-runner:'))
   const runner = compose.slice(compose.indexOf('\n  agy-runner:'), compose.indexOf('\n  agy-runner-net:'))
   const runnerNet = compose.slice(compose.indexOf('\n  agy-runner-net:'), compose.indexOf('\n  agy-github:'))
-  const github = compose.slice(compose.indexOf('\n  agy-github:'), compose.indexOf('\nnetworks:'))
+  const github = compose.slice(compose.indexOf('\n  agy-github:'), compose.indexOf('\n  agy-chrome:'))
+  const chrome = compose.slice(compose.indexOf('\n  agy-chrome:'), compose.indexOf('\n  agy-chrome-net:'))
+  const chromeNet = compose.slice(compose.indexOf('\n  agy-chrome-net:'), compose.indexOf('\nnetworks:'))
+
+  it('keeps Chrome off by default, in a container with nothing of agy in it', () => {
+    expect(chrome).toContain('profiles: [chrome]')
+    expect(chromeNet).toContain('profiles: [chrome]')
+    for (const setting of ['cap_drop: [ALL]', 'security_opt: ["no-new-privileges:true"]', 'read_only: true']) {
+      expect(chrome).toContain(setting)
+      expect(chromeNet).toContain(setting)
+    }
+    expect(chrome).not.toMatch(/cap_add|seccomp|apparmor|SYS_ADMIN|shm_size|ipc:/)
+    expect(chrome).toMatch(/pids_limit: \d+/)
+    expect(chrome).toMatch(/mem_limit: \d+m/)
+    expect(chrome).toMatch(/memswap_limit: \d+m/)
+    // Its volumes are the socket folder and the screenshots, and nothing else.
+    const mounts = chrome.split('\n').map(line => line.trim()).filter(line => /^- (agy-|\$|\.)/.test(line))
+    expect(mounts).toEqual(['- agy-chrome-sock:/run/agy-chrome', '- agy-chrome-shots:/chrome-shots'])
+    expect(chrome).not.toMatch(/agy-runner-home|agy-work|github|inbox|outbox|secrets:|discord|\$\{HOME\}|\/config/i)
+    // The runner sees both read-only; the bridge and the broker see neither.
+    expect(runner).toContain('- agy-chrome-sock:/run/agy-chrome:ro')
+    expect(runner).toContain('- agy-chrome-shots:/chrome-shots:ro')
+    expect(bridge + runnerNet + github + chromeNet).not.toMatch(/agy-chrome-sock|agy-chrome-shots/)
+    // Nothing waits for it: the other services start without it.
+    expect(bridge + runner + runnerNet + github).not.toMatch(/^\s+agy-chrome(-net)?:\s*$/m)
+  })
+
+  it('gives Chrome a network namespace of its own, behind the same egress rules', () => {
+    expect(chrome).toContain('network_mode: "service:agy-chrome-net"')
+    expect(chrome).toMatch(/depends_on:\n\s+agy-chrome-net:\n\s+condition: service_healthy/)
+    expect(chrome).not.toMatch(/^\s*networks:/m)
+    expect(chromeNet).toContain('build: ./runner-net')
+    expect(chromeNet).toContain('networks: [chrome-egress]')
+    expect(chromeNet).toMatch(/healthcheck:\n\s+test: \[CMD, \/usr\/local\/sbin\/firewall\.sh, check\]/)
+    expect(chromeNet).toContain('cap_add: [NET_ADMIN, NET_RAW]')
+    expect(chromeNet).not.toMatch(/volumes:|secrets:|relay|runner-egress|github-egress|bridge-egress/)
+    // No network in common with the bridge, the runner or the broker.
+    expect(bridge + runner + runnerNet + github).not.toContain('chrome-egress')
+  })
+
+  it('allows no MCP server unless one is named from outside', () => {
+    expect(runner).toContain('AGY_MCP_ALLOW: ${AGY_MCP_ALLOW:-}')
+    expect(bridge + github + chrome).not.toContain('AGY_MCP_ALLOW')
+  })
 
   it('keeps the GitHub broker off by default and its token away from agy', () => {
     expect(github).toContain('profiles: [github]')
@@ -118,8 +194,11 @@ describe('compose.yml', () => {
     expect(compose).not.toMatch(/^\s*ports:/m)
     expect(compose).not.toContain('docker.sock')
     expect(compose).not.toMatch(/privileged|pid:\s*host/)
-    // The one network_mode is the runner joining agy-runner-net; never the host's.
-    expect(compose.match(/network_mode:.*/g)).toEqual(['network_mode: "service:agy-runner-net"'])
+    // The runner joins agy-runner-net and Chrome joins agy-chrome-net; never the host's.
+    expect(compose.match(/network_mode:.*/g)).toEqual([
+      'network_mode: "service:agy-runner-net"',
+      'network_mode: "service:agy-chrome-net"',
+    ])
   })
 
   it('starts the runner only inside the namespace that has the egress rules', () => {
