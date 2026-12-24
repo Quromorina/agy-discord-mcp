@@ -2,8 +2,9 @@
 # Checks, against real containers, that the runner cannot reach private
 # addresses, that fetch-page is installed the way the README says, that
 # the GitHub broker keeps its token to itself (GitHub is never contacted),
-# and that Chrome in agy-chrome opens a public page for the runner, refuses
-# what it must and cannot reach a private address either.
+# that Chrome in agy-chrome opens a public page for the runner, refuses
+# what it must and cannot reach a private address either, and that send-shot
+# puts a screenshot into the outbox of the running request and nowhere else.
 #
 #   bash runner-net/verify.sh
 #
@@ -11,7 +12,9 @@
 # agy-runner-net:verify, agy-github:verify), starts them as a separate compose project
 # (agy-verify) with its own networks and volumes, and removes all of that at
 # the end. It does not touch a running agy-bridge project, its images, or the
-# files in ~/.config/agy-bridge. No agy login is needed: agy is never run.
+# files in ~/.config/agy-bridge. No agy login is needed: agy is never run
+# (the one run that goes through the runner, for send-shot, starts a stand-in
+# written below instead of agy).
 #
 # Each "blocked" check is paired with the same connection from a container
 # without the rules. If even that one fails, the check is reported as SKIP
@@ -81,12 +84,47 @@ expect_blocked() {
 
 mkdir "$WORK/www" "$WORK/github" "$WORK/github-state"
 cp runner/settings.example.json "$WORK/runner-settings.json"
+# What the runner starts in place of agy for the send-shot check: it runs the
+# commands agy would be asked to run, each as a command of its own, and prints
+# one JSON object the way agy does. It gets no request id from anywhere.
+cat > "$WORK/agy-stand-in" <<'EOF'
+#!/usr/bin/python3 -I
+import json
+import subprocess
+
+CASES = [
+    ("first", ["verify-shot.png"]),
+    ("again", ["verify-shot.png"]),
+    ("link", ["verify-link.png"]),
+    ("text", ["verify-text.png"]),
+    ("absolute", ["/chrome-shots/verify-shot.png"]),
+    ("relative", ["../chrome-shots/verify-shot.png"]),
+    ("passwd", ["/etc/passwd"]),
+    ("settings", ["/home/agy/.gemini/antigravity-cli/settings.json"]),
+    ("workfile", ["outbox/verify-chrome/page.png"]),
+    ("gif", ["verify-shot.gif"]),
+    ("space", ["verify shot.png"]),
+    ("option", ["--help"]),
+]
+lines = []
+for label, arguments in CASES:
+    done = subprocess.run(["send-shot"] + arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+    first = done.stdout.decode("utf-8", "replace").splitlines()[:1]
+    lines.append("CASE %s exit=%d %s" % (label, done.returncode, first[0] if first else ""))
+print(json.dumps({"status": "completed", "response": "\n".join(lines)}))
+EOF
+# Both are read by the runner's user, whoever runs this script.
+chmod 755 "$WORK/agy-stand-in"
+chmod 644 "$WORK/runner-settings.json"
 cat > "$WORK/override.yml" <<EOF
 services:
   agy-runner:
     image: agy-runner:verify
+    environment:
+      AGY_COMMAND: /opt/verify/agy-stand-in
     volumes:
       - $WORK/runner-settings.json:/home/agy/.gemini/antigravity-cli/settings.json:ro
+      - $WORK/agy-stand-in:/opt/verify/agy-stand-in:ro
   agy-runner-net:
     image: agy-runner-net:verify
   agy-github:
@@ -601,6 +639,99 @@ if compose logs agy-chrome 2>&1 | grep -Eq 'session end .*calls=[0-9]+ refused=1
   pass "agy-chrome logs counts and no address"
 else
   fail "agy-chrome log: $(compose logs agy-chrome 2>&1 | tail -n 3 | tr '\n' ' ')"
+fi
+
+echo "== send-shot: a screenshot into the outbox of the running request"
+mode=$(compose exec -T agy-runner stat -c '%U:%G %a' /usr/local/bin/send-shot)
+if [ "$mode" = "root:root 755" ] && ! compose exec -T agy-runner test -w /usr/local/bin/send-shot; then
+  pass "send-shot is root-owned, not writable by the runner user"
+else
+  fail "send-shot ownership or mode: $mode"
+fi
+# Outside a run there is no current request: nothing is copied anywhere.
+out=$(compose exec -T agy-runner send-shot verify-shot.png 2>&1 || true)
+if [ "$out" = "send-shot: error: no_request" ]; then
+  pass "outside a run send-shot has no request to send to (no_request)"
+else
+  fail "send-shot outside a run: $out"
+fi
+planted=$(compose exec -T -w /work -e PYTHONPATH=/work agy-runner sh -c \
+  'echo "raise SystemExit(\"PLANTED CODE RAN\")" > json.py; cp json.py http.py; send-shot verify-shot.png 2>&1; rm -f json.py http.py' || true)
+if echo "$planted" | grep -q 'no_request' && ! echo "$planted" | grep -q 'PLANTED'; then
+  pass "send-shot ignores Python files in /work and PYTHONPATH"
+else
+  fail "send-shot loaded code from /work or PYTHONPATH"
+fi
+# Which request is running is told on the runner's loopback only: the bridge's
+# network gets "not_found" where a command in the runner gets "no_request".
+ASK_CURRENT='import sys, urllib.request, urllib.error
+try:
+    print(urllib.request.urlopen(sys.argv[1], timeout=10).read().decode())
+except urllib.error.HTTPError as error:
+    print(error.code, error.read().decode())'
+inside=$(compose exec -T agy-runner python3 -c "$ASK_CURRENT" http://127.0.0.1:8765/current 2>&1 || true)
+outside=$(docker run --rm --network "${PROJECT}_relay" --entrypoint python3 agy-runner:verify -c "$ASK_CURRENT" \
+  http://agy-runner:8765/current 2>&1 || true)
+if echo "$inside" | grep -q '^404 .*"no_request"' && echo "$outside" | grep -q '^404 .*"not_found"'; then
+  pass "the current request is told to the runner's own loopback, not to the relay network"
+else
+  fail "GET /current: inside -> $inside, from the relay network -> $outside"
+fi
+# In the screenshot folder, next to the real one: a link to it and a text file
+# under an image name. Made in agy-chrome, the only side that can write there.
+in_chrome sh -c 'ln -s verify-shot.png /chrome-shots/verify-link.png \
+  && printf "not an image\n" > /chrome-shots/verify-text.png' || fail "could not prepare the extra files in /chrome-shots"
+# One run through the runner itself (POST /run with a request id). The runner
+# makes the outbox folder, starts the stand-in for agy, which calls send-shot
+# twelve times, and then collects the folder the way it does for Discord.
+RUN_SHOT='import json, urllib.request, urllib.error
+body = json.dumps({"prompt": "verify", "request_id": "verify-send-shot"}).encode()
+try:
+    answer = json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8765/run", data=body), timeout=300))
+except urllib.error.HTTPError as error:
+    raise SystemExit("HTTP %d %s" % (error.code, error.read().decode()))
+result = answer["result"]
+print(result.get("response"))
+print("FILES", json.dumps(result.get("files")), json.dumps(result.get("files_rejected")))'
+compose exec -T agy-runner python3 -c "$RUN_SHOT" > "$WORK/send-shot.log" 2>&1 || true
+sed 's/^/      | /' "$WORK/send-shot.log" | cut -c1-300
+sent() { grep -q "$1" "$WORK/send-shot.log"; }
+shot_size=$(compose exec -T agy-runner stat -c '%s' /chrome-shots/verify-shot.png 2>/dev/null || echo "?")
+if sent "^CASE first exit=0 send-shot: verify-shot.png ($shot_size bytes) -> outbox/verify-send-shot/verify-shot.png\$" \
+  && sent "^FILES \[{\"name\": \"01-verify-shot.png\", \"size\": $shot_size}\] \[\]\$"; then
+  pass "send-shot copies the screenshot into the running request's outbox, and the runner accepts it for sending"
+else
+  fail "send-shot in a run: the screenshot was not copied or not accepted"
+fi
+delivered=$(compose exec -T agy-runner python3 -c \
+  'd = open("/outbox/verify-send-shot/01-verify-shot.png", "rb").read(); print("png" if d.startswith(b"\x89PNG\r\n\x1a\n") else "other", len(d))' 2>&1 || true)
+if [ "$delivered" = "png $shot_size" ]; then
+  pass "the file in the shared outbox is the same PNG ($shot_size bytes)"
+else
+  fail "the file in the shared outbox: $delivered"
+fi
+if sent '^CASE again exit=1 send-shot: error: exists: verify-shot.png$'; then
+  pass "a second copy under the same name is refused: nothing is overwritten"
+else
+  fail "send-shot overwrote, or did not refuse, an existing file"
+fi
+if sent '^CASE link exit=1 send-shot: error: symlink: verify-link.png$' \
+  && sent '^CASE text exit=1 send-shot: error: content_mismatch: verify-text.png$'; then
+  pass "a link in /chrome-shots and a file that is not an image are refused"
+else
+  fail "send-shot accepted a link or a file that is not an image"
+fi
+if [ "$(grep -c '^CASE \(absolute\|relative\|passwd\|settings\|workfile\|gif\|space\) exit=1 send-shot: error: bad_name: argument 1$' "$WORK/send-shot.log")" -eq 7 ] \
+  && sent '^CASE option exit=2 usage: send-shot '; then
+  pass "paths, files elsewhere, names outside the screenshot form and options are refused"
+else
+  fail "send-shot accepted a path, another place, another kind of name or an option"
+fi
+left=$(compose exec -T agy-runner sh -c 'ls -A /work/outbox/verify-send-shot | tr "\n" " "; ls -A /outbox/verify-send-shot | tr "\n" " "' 2>&1 || true)
+if [ "$left" = "verify-shot.png 01-verify-shot.png " ] && [ "$(grep -c '^CASE ' "$WORK/send-shot.log")" -eq 12 ]; then
+  pass "the request's folders hold that one file and nothing else"
+else
+  fail "the request's folders after the run: $left"
 fi
 
 echo "== Chrome: private addresses"

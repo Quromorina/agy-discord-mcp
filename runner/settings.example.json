@@ -7,6 +7,8 @@
       "command(mkdir)",
       "command(fetch-page)",
       "command(gh-broker)",
+      "command(send-shot)",
+      "execute_url(*)",
       "mcp(chrome-devtools/list_pages)",
       "mcp(chrome-devtools/new_page)",
       "mcp(chrome-devtools/navigate_page)",

@@ -201,6 +201,75 @@ class RunnerTest(unittest.TestCase):
         self.write_settings(json.dumps({"permissions": {"allow": ["command(ls)"]}}))
         self.assertEqual(self.request("POST", "/run", {"prompt": "hi"})[0], 200)
 
+    def test_an_empty_settings_file_is_the_same_as_none(self):
+        # agy leaves, and fills in, a zero-byte mcp_config.json.
+        config_dir = os.path.join(self.home, ".gemini", "config")
+        os.makedirs(config_dir)
+        for content in ("", "\n", " \t\r\n"):
+            with open(os.path.join(config_dir, "mcp_config.json"), "w") as handle:
+                handle.write(content)
+            self.assertIsNone(server.settings_problem(self.config), repr(content))
+        self.assertEqual(self.request("POST", "/run", {"prompt": "hi"})[0], 200)
+        # Anything else that does not parse still stops the run.
+        for content in ("{", "null x", "\x00", "\ufeff", "//"):
+            with open(os.path.join(config_dir, "mcp_config.json"), "w") as handle:
+                handle.write(content)
+            self.assertEqual(server.settings_problem(self.config), "settings_invalid", repr(content))
+        with open(os.path.join(config_dir, "mcp_config.json"), "wb") as handle:
+            handle.write(b"\xff\xfe")
+        self.assertEqual(server.settings_problem(self.config), "settings_invalid")
+
+    def test_an_empty_file_does_not_hide_a_server_in_another_file(self):
+        config_dir = os.path.join(self.home, ".gemini", "config")
+        os.makedirs(config_dir)
+        with open(os.path.join(config_dir, "mcp_config.json"), "w"):
+            pass
+        self.write_settings(json.dumps({"mcpServers": {"discord": {"command": "node"}}}))
+        status, body, _ = self.request("POST", "/run", {"prompt": "hi"})
+        self.assertEqual((status, body["error"]), (503, "mcp_configured"))
+        self.assertEqual(self.calls(), [])
+
+    def test_current_request_is_told_only_during_a_run_with_an_outbox(self):
+        none = (404, {"ok": False, "error": "no_request"})
+        self.assertEqual(self.request("GET", "/current")[:2], none)
+        self.set_mode("sleep")
+        port = self.start()
+
+        def run(body):
+            marker = os.path.join(self.bin, "started")
+            if os.path.exists(marker):
+                os.unlink(marker)
+            sock = socket.create_connection(("127.0.0.1", port))
+            payload = json.dumps(body).encode()
+            head = "POST /run HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(payload)
+            sock.sendall(head.encode() + payload)
+            pid = self.wait_started()
+            answer = self.request("GET", "/current")[:2]
+            sock.close()
+            self.assert_gone(pid)
+            deadline = time.time() + 10
+            while not any("kind=cancelled" in line for line in self.logs):
+                self.assertLess(time.time(), deadline, "run did not end")
+                time.sleep(0.05)
+            self.logs.clear()
+            return answer
+
+        # No outbox volume: nothing would be collected, so nothing is told.
+        self.assertEqual(run({"prompt": "hi", "request_id": "req-1"}), none)
+        self.config.outbox_dir = os.path.join(self.tmp.name, "shared")
+        os.makedirs(self.config.outbox_dir)
+        self.assertEqual(run({"prompt": "hi"}), none)
+        self.assertEqual(run({"prompt": "hi", "request_id": "req-2"}), (200, {"ok": True, "request_id": "req-2"}))
+        # And not after the run has ended.
+        self.assertEqual(self.request("GET", "/current")[:2], none)
+
+    def test_current_request_is_for_loopback_callers_only(self):
+        current = {"request_id": "req-1"}
+        self.assertEqual(server.current_answer(current, "127.0.0.1"), (200, {"ok": True, "request_id": "req-1"}))
+        for host in ("172.18.0.3", "10.0.0.2", "192.168.0.10", "8.8.8.8", "::1", "::ffff:127.0.0.1", ""):
+            self.assertEqual(server.current_answer(current, host), (404, {"ok": False, "error": "not_found"}), host)
+        self.assertEqual(server.current_answer({"request_id": None}, "127.0.0.1")[0], 404)
+
     def wait_started(self):
         marker = os.path.join(self.bin, "started")
         deadline = time.time() + 10

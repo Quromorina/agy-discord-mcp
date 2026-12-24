@@ -1716,6 +1716,8 @@ class ExampleFiles(unittest.TestCase):
         self.assertEqual(commands, [
             "command(python3)", "command(ls)", "command(cat)", "command(mkdir)", "command(fetch-page)",
             "command(gh-broker)",
+            # Not GitHub's: copies a screenshot into the reply's outbox (runner/send_shot.py).
+            "command(send-shot)",
         ])
         self.assertIn("command(git push)", settings["permissions"]["deny"])
         self.assertNotIn("mcpServers", settings)

@@ -6,6 +6,9 @@ POST /run  {"prompt": str, "conversation_id": str?, "request_id": str?, "attachm
                                  files, files_rejected}}
   -> 4xx/5xx {"ok": false, "error": "<kind>"}
 GET /healthz -> 200 {"ok": true}
+GET /current -> 200 {"ok": true, "request_id": str} while a run with an outbox
+  folder is going on, for callers on the loopback address only (send-shot);
+  404 otherwise
 
 Design rules:
 - agy is started with a fixed argument list. No auto-approve flag is ever
@@ -22,6 +25,8 @@ Design rules:
 - Files agy wants to send back must be regular files directly inside
   <workdir>/outbox/<request_id>/. They are checked (no links, type, size,
   count) and the accepted ones copied to the outbox volume the bridge reads.
+- Which request is running is told by this process (GET /current), not by
+  agy: the send-shot command asks here instead of taking a request id.
 - Standard library only.
 """
 
@@ -186,7 +191,13 @@ def settings_problem(config):
     for path in config.settings_files:
         try:
             with open(path, "r", encoding="utf-8") as handle:
-                data = json.load(handle)
+                text = handle.read()
+            # An empty file (no bytes, or JSON white space only) registers
+            # nothing, however it is read; agy itself starts from one. A file
+            # with anything else in it must parse.
+            if not text.strip(" \t\r\n"):
+                continue
+            data = json.loads(text)
         except FileNotFoundError:
             continue
         except (OSError, ValueError):
@@ -604,8 +615,25 @@ def run_agy(config, prompt, conversation_id, connection=None, request_id=None, a
     return 200, {"ok": True, "result": result}, fields
 
 
+def current_answer(current, client_host):
+    """The answer to GET /current: (status, body).
+
+    Only a caller on the loopback address is told, which is a command agy
+    started in this container (send-shot). The id is the one of the run that
+    holds the lock, and only when that run has an outbox folder.
+    """
+    if not client_host.startswith("127."):
+        return 404, {"ok": False, "error": "not_found"}
+    request_id = current.get("request_id")
+    if not request_id:
+        return 404, {"ok": False, "error": "no_request"}
+    return 200, {"ok": True, "request_id": request_id}
+
+
 def make_handler(config):
     run_lock = threading.Lock()
+    # Set while a run holds run_lock, by the thread that holds it.
+    current = {"request_id": None}
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "agy-runner"
@@ -631,6 +659,8 @@ def make_handler(config):
         def do_GET(self):
             if self.path == "/healthz":
                 self.reply(200, {"ok": True})
+            elif self.path == "/current":
+                self.reply(*current_answer(current, self.client_address[0]))
             else:
                 self.reply(404, {"ok": False, "error": "not_found"})
 
@@ -658,10 +688,12 @@ def make_handler(config):
                 return
             started = time.monotonic()
             try:
+                current["request_id"] = request_id if config.outbox_dir else None
                 status, body, fields = run_agy(
                     config, prompt, conversation_id, self.connection, request_id, attachments
                 )
             finally:
+                current["request_id"] = None
                 run_lock.release()
             extra = "".join(" %s=%s" % item for item in sorted(fields.items()))
             log(
