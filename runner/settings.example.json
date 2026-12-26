@@ -8,6 +8,7 @@
       "command(fetch-page)",
       "command(gh-broker)",
       "command(send-shot)",
+      "command(send-image)",
       "execute_url(*)",
       "mcp(chrome-devtools/list_pages)",
       "mcp(chrome-devtools/new_page)",

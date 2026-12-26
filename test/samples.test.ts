@@ -45,6 +45,7 @@ describe('runner/settings.example.json', () => {
       'command(fetch-page)',
       'command(gh-broker)',
       'command(send-shot)',
+      'command(send-image)',
       'execute_url(*)',
     ])
     expect(settings.permissions.allow.filter((entry: string) => /\bgit\b/.test(entry))).toEqual([])
@@ -132,6 +133,19 @@ describe('runner/Dockerfile', () => {
     expect(script).not.toMatch(/environ|getenv|argparse|subprocess/)
     expect(script).toContain('SHOTS_DIR = "/chrome-shots"')
     expect(script).toContain('WORKDIR = "/work"')
+  })
+
+  it('installs send-image the same way, with fixed places and no request or conversation of its own', () => {
+    expect(dockerfile).toContain('COPY --chown=root:root --chmod=0755 send_image.py /usr/local/bin/send-image')
+    expect(dockerfile.indexOf('/usr/local/bin/send-image')).toBeLessThan(dockerfile.indexOf('\nUSER agy'))
+    const script = read('runner', 'send_image.py')
+    expect(script.split('\n')[0]).toBe('#!/usr/bin/python3 -I')
+    // Nothing from the environment or the arguments chooses a folder.
+    expect(script).not.toMatch(/environ|getenv|argparse|subprocess/)
+    expect(script).toContain('BRAIN_DIR = "/home/agy/.gemini/antigravity-cli/brain"')
+    expect(script).toContain('WORKDIR = "/work"')
+    // The runner's user, whose home that folder is in.
+    expect(dockerfile).toContain('ENV HOME=/home/agy')
   })
 })
 
