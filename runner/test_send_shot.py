@@ -234,6 +234,32 @@ class SendShotTest(unittest.TestCase):
         with open(os.path.join(self.outbox, "page.png"), "rb") as handle:
             self.assertEqual(handle.read(), b"first")
 
+    def test_a_failure_part_way_leaves_none_of_the_files_of_that_call(self):
+        self.put(self.shots, "b.jpg", JPG)
+        self.put(self.shots, "c.webp", WEBP)
+        self.put(self.outbox, "note.txt", b"was here")
+        real = send_shot.write_new
+
+        def racing(dest_fd, name, data):
+            # Someone else makes the third name after the checks have passed.
+            if name == "c.webp":
+                self.put(self.outbox, "c.webp", b"someone else")
+            real(dest_fd, name, data)
+
+        send_shot.write_new = racing
+        try:
+            status, out, err = self.run_main("page.png", "b.jpg", "c.webp")
+        finally:
+            send_shot.write_new = real
+        self.assertEqual((status, out, err), (1, "", "send-shot: error: exists: c.webp\n"))
+        # The two it had made are gone; what others put there is untouched.
+        self.assertEqual(sorted(os.listdir(self.outbox)), ["c.webp", "note.txt"])
+        with open(os.path.join(self.outbox, "c.webp"), "rb") as handle:
+            self.assertEqual(handle.read(), b"someone else")
+        os.unlink(os.path.join(self.outbox, "c.webp"))
+        self.assertEqual(self.run_main("page.png", "b.jpg", "c.webp")[0], 0)
+        self.assertEqual(sorted(os.listdir(self.outbox)), ["b.jpg", "c.webp", "note.txt", "page.png"])
+
     def test_keeps_the_folder_to_five_files_and_eight_megabytes(self):
         for index in range(6):
             self.put(self.shots, "s%d.png" % index, PNG)
