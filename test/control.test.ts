@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { formatDuration, parseControlCommand } from '../src/control.js'
+import { formatDuration, isControlCommandText, parseControlCommand } from '../src/control.js'
 
 describe('parseControlCommand', () => {
   it('recognizes bare ! and / commands, case-insensitively', () => {
@@ -25,6 +25,31 @@ describe('parseControlCommand', () => {
     expect(parseControlCommand('!unknown')).toBeUndefined()
     expect(parseControlCommand('hello <@1> !stop')).toBeUndefined()
     expect(parseControlCommand('')).toBeUndefined()
+  })
+})
+
+describe('isControlCommandText', () => {
+  it('covers everything parseControlCommand accepts', () => {
+    for (const text of ['!status', '/STOP', '  !new  ', '!help', '!cancel', '!reset', '<@123456789> !stop', '<@!123456789><@&42> /status']) {
+      expect(parseControlCommand(text)).toBeDefined()
+      expect(isControlCommandText(text)).toBe(true)
+    }
+  })
+
+  it('also sees a command behind trailing mentions, full-width marks and hidden characters', () => {
+    expect(isControlCommandText('!stop <@123456789>')).toBe(true)
+    expect(isControlCommandText('<@1> !new <@&2> @everyone')).toBe(true)
+    expect(isControlCommandText('！ｓｔｏｐ')).toBe(true)
+    expect(isControlCommandText('!\u200Bstop')).toBe(true)
+    expect(isControlCommandText('! status')).toBe(true)
+  })
+
+  it('leaves ordinary requests alone', () => {
+    expect(isControlCommandText('!stop the server please')).toBe(false)
+    expect(isControlCommandText('<@1> please check the status')).toBe(false)
+    expect(isControlCommandText('!unknown')).toBe(false)
+    expect(isControlCommandText('!constructor')).toBe(false)
+    expect(isControlCommandText('')).toBe(false)
   })
 })
 

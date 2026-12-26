@@ -21,6 +21,20 @@ export function parseControlCommand(content: string): ControlCommand | undefined
   return COMMAND_ALIASES[match[1].toLowerCase()]
 }
 
+// Stricter reading used for bot authors, who never get control commands: the
+// message counts as one when, with every mention removed wherever it stands
+// and width/case folded, what is left is a command. Such a message is dropped,
+// so it is neither obeyed nor handed to the runner as a prompt.
+export function isControlCommandText(content: string): boolean {
+  const stripped = content
+    .normalize('NFKC')
+    .replace(/<(?:@[!&]?|#)\d+>|@everyone|@here/g, ' ')
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .trim()
+  const match = /^[!/]\s*([a-z]+)$/i.exec(stripped)
+  return match !== null && Object.hasOwn(COMMAND_ALIASES, match[1].toLowerCase())
+}
+
 export function formatDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000))
   const hours = Math.floor(totalSeconds / 3600)
