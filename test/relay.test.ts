@@ -156,8 +156,49 @@ describe('RelayController', () => {
     expect(logs).toEqual(['run finished message=m1 status=completed denied=0'])
   })
 
+  describe('messages from an allowlisted bot', () => {
+    it('runs an ordinary request and passes the bot mark to the runner', async () => {
+      await deliver(message('b1', '<@1> summarize the log', { authorIsBot: true }))
+      expect(runner.calls).toHaveLength(1)
+      expect(runner.calls[0].message.authorIsBot).toBe(true)
+      runner.pending[0].resolve({ text: 'done', status: 'completed' })
+      await relay.whenIdle('chan')
+      expect(bridge.sent).toEqual([{ chatId: 'chan', text: 'done', replyTo: 'b1' }])
+    })
+
+    it('neither obeys a control command nor runs it as a prompt', async () => {
+      await deliver(message('m1'))
+      await deliver(message('m2'))
+      const commands = ['!stop', '<@1> /stop', '!cancel <@1>', '!new', '<@1> !reset', '!status', '/help']
+      for (const [index, content] of commands.entries()) {
+        await deliver(message(`b${index}`, content, { authorIsBot: true }))
+      }
+      await relay.whenIdle('nowhere')
+
+      // The running task and the queue are untouched, and nothing was answered.
+      expect(runner.calls.map(call => call.message.id)).toEqual(['m1'])
+      expect(runner.forgets).toEqual([])
+      expect(bridge.sent).toEqual([])
+      expect(status('m2')).toBe('pending')
+      for (const index of commands.keys()) expect(status(`b${index}`)).toBe('handled')
+
+      runner.pending[0].resolve({ text: 'one' })
+      await vi.waitFor(() => expect(runner.pending).toHaveLength(2))
+      runner.pending[1].resolve({ text: 'two' })
+      await relay.whenIdle('chan')
+      expect(runner.calls.map(call => call.message.id)).toEqual(['m1', 'm2'])
+    })
+
+    it('still obeys the same commands from a person', async () => {
+      await deliver(message('m1'))
+      await deliver(message('h1', '!stop'))
+      await relay.whenIdle('chan')
+      expect(bridge.sent.map(sent => sent.text)).toEqual(['Stopped the running agy task.'])
+    })
+  })
+
   describe('with a file exchange', () => {
-    const shot = { id: 'a1', name: 'shot.png', contentType: 'image/png', size: 3, url: 'https://cdn.discordapp.com/x' }
+    const shot ={ id: 'a1', name: 'shot.png', contentType: 'image/png', size: 3, url: 'https://cdn.discordapp.com/x' }
     let received: ReceivedAttachments
     let loaded: LoadedOutbound
     let loadCalls: { requestId: string; listed: OutboundListing[] }[]

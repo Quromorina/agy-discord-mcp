@@ -89,7 +89,9 @@ Limits worth knowing:
   "channels": {
     "REPLACE_WITH_TEST_CHANNEL_ID": {
       "requireMention": true,
-      "allowUsers": ["<YOUR_DISCORD_USER_ID>"]
+      "allowUsers": ["<YOUR_DISCORD_USER_ID>"],
+      "allowBots": [],
+      "maxBotTurns": 3
     }
   },
   "pending": {}
@@ -97,8 +99,39 @@ Limits worth knowing:
 ```
 
 - A message is accepted only if its channel is listed **and** its author is in that channel's `allowUsers` **and** (with `requireMention`) it mentions the bot or replies to it.
-- At startup the bot refuses to run if any channel has an empty `allowUsers`, or if a channel or user ID is not numeric (an unreplaced placeholder).
+- At startup the bot refuses to run if any channel has an empty `allowUsers`, or if a channel, user or bot ID is not numeric (an unreplaced placeholder).
 - Access is never changed from Discord. Edit the file on the host and restart the bridge.
+
+### Requests from other bots
+
+By default every message written by a bot is ignored. To let particular bots ask for work in a channel, list their user IDs in that channel's `allowBots` (the IDs below are made up):
+
+```json
+"123456789012345678": {
+  "requireMention": true,
+  "allowUsers": ["111111111111111111"],
+  "allowBots": ["222222222222222222", "333333333333333333"],
+  "maxBotTurns": 3
+}
+```
+
+`allowBots` and `maxBotTurns` are optional; an `access.json` without them behaves as before. A message from a bot is accepted only when all of these hold:
+
+- its author is in the channel's `allowBots`. A bot ID in `allowUsers` admits nothing: that list is for people;
+- it is not this bot's own message and not a webhook message;
+- it is in a listed channel (a thread is checked against its parent), never a DM;
+- its text contains an explicit mention of this bot, `<@ID>` or `<@!ID>`. This holds even with `requireMention: false`. The ping Discord adds to a reply, being a reply to this bot, `mentionPatterns`, role mentions and `@everyone` do not count, so two bots that only answer each other's replies do not keep each other going.
+
+What an allowed bot does not get:
+
+- **Relay commands.** A bot message that is a command (`!status`, `/stop`, an alias such as `!cancel`, with mentions before or after it) is dropped: it is not obeyed and not passed to agy as a request.
+- **Pairing.** Bots are never offered a pairing code.
+- **A ping.** The answer to a bot's request is posted as a reply without the reply ping. Answers to people still ping the person.
+- **A person's standing in the prompt.** agy is told the request comes from a bot (`author_type: bot`), and the bot's name and text sit in the same untrusted block as a user's.
+
+**Request limit.** In one conversation (a channel, or each thread on its own) at most `maxBotTurns` bot requests (default 3, whole number from 1 to 100) are run in a row. When any user in the channel's `allowUsers` posts there, addressed to the bot or not, the count starts again. Once the limit is reached the next bot request is not run and gets one plain notice (no reply, no mentions); further ones are ignored silently until a person posts. The count is taken once, when the message is accepted, and kept in `bot-turns.json` in the state directory, so a restart does not clear it and concurrent messages cannot pass the limit. If that file cannot be written, bot requests are dropped.
+
+The limit counts requests, not time: a bot that asks on a schedule in a channel where nobody else writes stops after `maxBotTurns` requests until a person posts there.
 
 ## What agy may do
 
@@ -478,7 +511,7 @@ Send one of these as the whole message (`@bot !status` works in a mention-gated 
 | `!new` | forget the channel's conversation so the next message starts fresh |
 | `!help` | list the commands |
 
-`/status`, `/stop`, `/new`, `/help`, and the aliases `!cancel` / `!reset` work the same way. Runs in one channel are serial. A message that arrives during a run is marked with ⏳ only if the bot has the Add Reactions permission; the minimal invite below does not grant it, and the message is still queued.
+`/status`, `/stop`, `/new`, `/help`, and the aliases `!cancel` / `!reset` work the same way. Commands are for people: from a bot they are ignored (see [Requests from other bots](#requests-from-other-bots)). Runs in one channel are serial. A message that arrives during a run is marked with ⏳ only if the bot has the Add Reactions permission; the minimal invite below does not grant it, and the message is still queued.
 
 ## When a run fails
 
