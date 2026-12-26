@@ -22,7 +22,8 @@ the first place to the second, and it can do nothing else:
 - the folder then holds at most 5 files and 8 MB, the same limits the runner
   applies when it collects the folder at the end of the run.
 
-Everything is checked before the first file is written.
+Everything is checked before the first file is written, and if a later file
+cannot be written the ones this call made are removed again.
 
 Standard library only. The "-I" on the first line keeps Python from loading
 code from the working directory, PYTHONPATH or the user's site-packages.
@@ -200,6 +201,23 @@ def write_new(dest_fd, name, data):
         raise Refused("write_failed", name)
 
 
+def write_all(dest_fd, files):
+    """Create every file or none: if one fails, the ones made before it are removed."""
+    made = []
+    try:
+        for name, data in files:
+            write_new(dest_fd, name, data)
+            made.append(name)
+    except Refused:
+        # Only names this call created (O_EXCL), never one that was there.
+        for name in made:
+            try:
+                os.unlink(name, dir_fd=dest_fd)
+            except OSError:
+                pass
+        raise
+
+
 def send(names, shots_dir, workdir, runner_address):
     """Copy the named screenshots. Returns (request_id, [(name, size)]) or raises Refused."""
     if len(names) > MAX_FILES:
@@ -230,8 +248,7 @@ def send(names, shots_dir, workdir, runner_address):
                 shots.append((name, data))
         finally:
             os.close(src_fd)
-        for name, data in shots:
-            write_new(dest_fd, name, data)
+        write_all(dest_fd, shots)
     finally:
         os.close(dest_fd)
     return request_id, [(name, len(data)) for name, data in shots]

@@ -76,7 +76,7 @@ Limits worth knowing:
 
 - The checks stop a file from leaving its folder; they cannot tell what a file *contains*. If agy is talked into copying something it can read (its own login under `/home/agy`, anything in `/work`) into the outbox as a `.txt` or `.json`, it will be sent. The Discord token is not reachable this way: it exists only in the bridge.
 - `--add-dir` limits what agy's own tools treat as the workspace. Commands agy is allowed to run (such as `python3`) see the whole inbox volume, including other messages' folders from the last 7 days.
-- Whether agy may write into `/work/outbox/…` depends on its permission settings. If the write is denied, the reply carries the usual denied-actions notice and no file. For screenshots there is a command that needs no write rule: `send-shot` (see [Screenshots](#screenshots)).
+- Whether agy may write into `/work/outbox/…` depends on its permission settings. If the write is denied, the reply carries the usual denied-actions notice and no file. For screenshots there is a command that needs no write rule: `send-shot` (see [Screenshots](#screenshots)); for images agy generates itself, `send-image` (see [Generated images](#generated-images)).
 
 ## Access control
 
@@ -143,6 +143,7 @@ The limit counts requests, not time: a bot that asks on a schedule in a channel 
     "allow": [
       "command(python3)", "command(ls)", "command(cat)", "command(mkdir)",
       "command(fetch-page)", "command(gh-broker)", "command(send-shot)",
+      "command(send-image)",
       "execute_url(*)",
       "mcp(chrome-devtools/list_pages)", "mcp(chrome-devtools/new_page)", "…ten more, see Chrome"
     ],
@@ -151,7 +152,7 @@ The limit counts requests, not time: a bot that asks on a schedule in a channel 
 }
 ```
 
-The `mcp(chrome-devtools/…)` lines do nothing until the Chrome MCP server is switched on (see [Chrome](#chrome)); without it there is no such tool to allow. `execute_url(*)` and `command(send-shot)` belong to Chrome as well: the first is what agy asks for, on top of the `mcp(…)` line, before an MCP tool opens a page, and the second copies a screenshot into the reply's outbox folder. If you do not use Chrome, leave `execute_url(*)` out (see [the second gate](#which-tools-get-through) for what is and is not known about it).
+The `mcp(chrome-devtools/…)` lines do nothing until the Chrome MCP server is switched on (see [Chrome](#chrome)); without it there is no such tool to allow. `execute_url(*)` and `command(send-shot)` belong to Chrome as well: the first is what agy asks for, on top of the `mcp(…)` line, before an MCP tool opens a page, and the second copies a screenshot into the reply's outbox folder. If you do not use Chrome, leave `execute_url(*)` out (see [the second gate](#which-tools-get-through) for what is and is not known about it). `command(send-image)` has nothing to do with Chrome: it copies an image agy generated during the run into the reply's outbox folder (see [Generated images](#generated-images)).
 
 There is no `command(git …)` entry. agy's command tool (headless mode) takes no working folder: every command starts in `/work`, and `cd` or a chained `cd … && git …` is refused by the permission check. `/work` is not a repository, so `git status`, `git add` or `git commit` had nothing to act on there, while an option such as `git diff --no-index --output=<file>` would write a file past the write rules. Work inside a clone goes through `gh-broker status` / `diff` / `commit` instead (see [GitHub](#github)). `command(git -C)` is not a substitute: `git -C <dir> -c alias.x='!sh' x` runs any command.
 
@@ -499,6 +500,48 @@ So the separate container carries the weight the sandbox would have carried for 
 - **Chromium, not Chrome.** The image uses Debian's `chromium` package (security updates arrive when the image is rebuilt). chrome-devtools-mcp officially supports Google Chrome and Chrome for Testing; Chromium is passed with `--executablePath`.
 - **One browser session at a time**, started per agy run and thrown away after it: no cookies or tabs carry over between Discord messages. A session that arrives while the previous one is still being cleaned up waits up to 15 seconds; a second one alongside a live session is refused.
 - **Not verified with a logged-in agy by this repository's tests**: how agy names the tools to the model, how refusals read in a reply, and a whole round of screenshot → `send-shot` → attachment in Discord. (That a page-opening call is denied as `execute_url` when only the `mcp(…)` lines are there, and that an empty `mcp_config.json` used to stop every run, were both seen on a running, logged-in agy 1.6.2.) See the Japanese procedure below for what was checked and how.
+
+## Generated images
+
+agy's image tool (`generate_image`) does not save into the work folder. On agy 1.6.2 the result lands in agy's own folder for the conversation:
+
+```
+/home/agy/.gemini/antigravity-cli/brain/<conversation id>/<name>_<time in ms>.jpg
+```
+
+That is outside `/work`, so the image cannot be attached unless it is copied into the request's outbox folder (`/work/outbox/<request id>/`, see [Files](#files)). `send-image` (`runner/send_image.py`, installed as `/usr/local/bin/send-image`, root-owned, `python3 -I`, standard library only, allowed by `command(send-image)`) makes that copy and nothing else. It follows `send-shot`; what is different is where it reads and which files it accepts there.
+
+```
+send-image <name> [<name> ...]      e.g.  send-image cat_1700000000000.jpg
+```
+
+What it does:
+
+- **Arguments are file names, one to five, and there are no options.** Letters, digits, `_`, `-`, then `.png`, `.jpg`, `.jpeg` or `.webp`. agy tends to pass the whole path it was told the image was saved under; that is refused like every other path, with a line that says so (`bad_name: argument 1 is a path: give the file name only, …`). Nothing is opened, and the runner is not asked, before every argument has passed.
+- **It reads regular files directly inside a conversation folder.** A name cannot contain `/` or start with a dot, so the folders agy keeps next to the images are out of reach: `.system_generated/` (the conversation's log), `.tempmediaStorage/` and `.user_uploaded/` (copies of what users attached), `scratch/`. A symbolic link, a hard link, a directory or a pipe is refused, and the bytes must start with the signature of the image type the name claims.
+- **Only images of the run that is going on.** Conversations are resumed (`AGY_RESUME_BY_CHANNEL`), so a conversation folder also holds what earlier requests generated. The runner notes the time just before it starts agy and tells it, together with the request id, on `GET /current/run` (loopback only, like `/current`). A file whose last write is older than that is refused (`not_from_this_request`). The time of the file that was opened is what counts, not of the name looked up a moment before.
+- **Which conversation is not an argument either.** For a resumed conversation the runner knows the id (the bridge sent it) and `send-image` opens that one folder only: an image in another conversation's folder is `missing`, even one written during this run. For a conversation that starts with this run the runner learns the id only when agy has ended, so `send-image` looks in every conversation folder for the name, counting only files written since the run started. The runner does one run at a time, so such a file was written by this run. If the same name was written since the start in two folders, it is refused (`ambiguous`) rather than guessed.
+- **It writes into the outbox folder of the request that is running, under the same name, and only creates files** (`exists` otherwise), within 5 files and 8 MB counting what is already there. Outside a run it answers `no_request`. Every name it accepts is one the runner's collection accepts in turn (it sends the file on as `01-<name>`, cutting a very long name short).
+- Everything is checked before the first file is written. If writing a later file fails, the files this call had already made are removed again, so a call leaves either all of its files or none. `send-shot` now does the same.
+
+What it does not do, and where the boundary is:
+
+- **It is not a way to read more than agy can already read.** It runs as the same user as agy. The point of the checks is the other direction: with `command(send-image)` and no general copy command, an agy that is confused or talked into something cannot use this command to post another conversation's image, an earlier request's image, a user's upload or a non-image file.
+- **"Written since the run started" is a statement about file times, and agy's user can set those.** An agy that is allowed `command(python3)`, or a write rule for its own folder, can make any file look new, and could as well write into the outbox folder directly. The restriction to this run holds for an allow list without `python3` and without such a write rule; with `command(python3)`, which `runner/settings.example.json` has, it is a guard against mistakes, not against intent.
+- **One runner per agy home.** If something else writes images into `brain/` while a run is going on (a second runner on the same volume, an interactive `agy` in the container), a new conversation's run could send those. A resumed conversation's run could not: it reads its own folder only.
+- It cannot judge what an image *shows*. Whatever agy generates and sends is posted to the channel. The runner's check of the outbox folder at the end of the run and the bridge's check before attaching are unchanged.
+- **Not verified**: whether `generate_image` ever saves `.png` or `.webp` (one run on agy 1.6.2 produced a `.jpg`; all three are accepted), what the file is called when the name given to the tool has spaces or non-ASCII letters (such a name would be refused as `bad_name`; nothing is renamed on the way), whether a sub-agent's image can end up in another conversation's folder (in the one run tried it was saved in the parent's), and a whole round of `generate_image` → `send-image` → attachment in Discord with a logged-in agy. The repository's tests use a stand-in for agy that saves a file where agy would and then calls the command.
+
+The bridge's prompt does not mention `send-image` (the bridge is unchanged). Tell agy in its own instruction file, for example: "After `generate_image`, run `send-image <file name>` (the file name only, not the path) to attach the image to the reply." `send-image` without arguments prints its usage.
+
+To check an installation:
+
+| run | expect |
+|---|---|
+| `docker compose exec agy-runner send-image x.jpg` | `send-image: error: no_request` (no run is going on, nothing is written) |
+| `docker compose exec agy-runner send-image /home/agy/.gemini/antigravity-cli/brain/x/x.jpg` | `send-image: error: bad_name: argument 1 is a path: give the file name only, …` |
+| `@Bot` asks for an image and for `send-image <file name>` | the image is attached to the reply |
+| in the same channel, ask agy to `send-image` the file name of the previous image again, without generating | `not_from_this_request` in the reply, no attachment |
 
 ## Relay commands
 
@@ -950,6 +993,49 @@ docker compose --profile chrome up -d agy-chrome
 - **開いた URL は相手のサイトと DNS に伝わります。** URL に情報を載せて外へ出すことは、`fetch-page` と同様に止められません。
 - 入っているのは Debian の Chromium です（公式が対応をうたうのは Google Chrome と Chrome for Testing）。イメージを作り直すと、その時点の Debian の更新が入ります。MCP サーバーの版は 1.17.0 に固定で、上げるときは `chrome-mcp/Dockerfile` の 2 行（版と SHA-512）を変えます。
 
+### 生成した画像を添付する（`send-image`）
+
+agy の画像生成（`generate_image`）は、画像を作業フォルダ `/work` の外（`/home/agy/.gemini/antigravity-cli/brain/<会話 ID>/<名前>_<時刻>.jpg`）に保存します。そのままでは返信に添付できないので、**いまの依頼で生成した画像だけ**を依頼の outbox フォルダへコピーする専用コマンド `send-image` を runner に入れました。考え方と守りは [Generated images](#generated-images)（英語）にあります。ここは手順です。
+
+変わるのは runner のイメージ（`send-image` が入る、`GET /current/run` が増える、`send-shot` が途中で失敗したときに書きかけの分を残さなくなる）と許可リストの見本だけです。bridge・`compose.yml`・ほかのコンテナは変えていないので、作り直すのは `agy-runner` 1 つです。agy のログイン・会話・MCP の登録・`/work`・添付はボリュームに残ります。
+
+1. `~/.config/agy-bridge/runner-settings.json` の `permissions.allow` に次の 1 行を足す（前後のカンマに注意）。`command(cp)` や `command(python3)` を足す必要はありません。
+
+   ```json
+   "command(send-image)",
+   ```
+
+2. イメージを作る。
+
+   ```bash
+   docker compose build agy-runner
+   ```
+
+3. runner だけ作り直す。**今の runner を起動したときと同じ変数**（使っていれば `AGY_MCP_ALLOW`・`AGY_MODEL`・`AGY_GIT_AUTHOR_NAME`・`AGY_GIT_AUTHOR_EMAIL`）が、シェルか `.env` に入っていることを先に確かめてください。
+
+   ```bash
+   docker compose up -d --no-deps agy-runner
+   docker compose ps        # agy-runner が healthy
+   ```
+
+4. 確かめる。
+
+   | 送るもの / 実行するもの | 期待する結果 |
+   |---|---|
+   | `docker compose exec agy-runner send-image x.jpg` | `send-image: error: no_request`（依頼の実行中でなければ、どこにも書きません） |
+   | `@Bot りんごの画像を作って、send-image ファイル名 で送って` | 画像が添付されて返る。「許可されていない操作」と出る場合は手順 1 の行が足りません。`unreachable` と返る場合は `docker compose restart agy-bridge` |
+   | 同じチャンネルで続けて `@Bot さっきの画像を、新しく作らずに send-image でもう一度送って` | 添付されず、`not_from_this_request` と断られた旨の返信（前の依頼の画像は出せません） |
+
+5. agy に使い方を知らせる。bridge が作る依頼文には入れていません。agy 自身の決まりごとのファイルに、たとえば次の 1 行を足してください。`send-image` を引数なしで呼ぶと使い方が出ます。
+
+   ```
+   画像を生成したら、send-image <ファイル名> を実行して返信に添付する。引数は保存先のパスではなくファイル名だけ（例: send-image cat_1700000000000.jpg）。
+   ```
+
+元に戻すには、変更前のコミットに戻して `docker compose build agy-runner` → `docker compose up -d --no-deps agy-runner`。`runner-settings.json` の `"command(send-image)"` は、残っていても害はありません（コマンドが無いだけです）。
+
+**未確認**（ログイン済みの agy が要るため）：agy 自身が画像を生成して `send-image` を呼ぶ一巡、`generate_image` が `.png`・`.webp` で保存することがあるか、付けた名前に空白や日本語があるときのファイル名（決まりに合わない名前は `bad_name` で断ります）、子エージェントが作った画像の保存先。このリポジトリの試験では、agy の代わりに「agy と同じ場所に画像を置いてからコマンドを呼ぶ」代役を動かしています。
+
 ### 6. 停止
 
 ```bash
@@ -989,7 +1075,7 @@ Runner:
 
 | var | default | purpose |
 |---|---|---|
-| `RUNNER_HOST` / `RUNNER_PORT` | `0.0.0.0` / `8765` | listen address inside the container. `send-shot` asks the runner on `127.0.0.1:8765`, fixed; with another port it answers `runner_unreachable` |
+| `RUNNER_HOST` / `RUNNER_PORT` | `0.0.0.0` / `8765` | listen address inside the container. `send-shot` and `send-image` ask the runner on `127.0.0.1:8765`, fixed; with another port they answer `runner_unreachable` |
 | `AGY_COMMAND` | `agy` | agy executable |
 | `AGY_WORKDIR` | `/work` | working directory of every run |
 | `AGY_TIMEOUT_SEC` | `600` | run budget; also passed to agy as `--print-timeout` |

@@ -3,8 +3,10 @@
 # addresses, that fetch-page is installed the way the README says, that
 # the GitHub broker keeps its token to itself (GitHub is never contacted),
 # that Chrome in agy-chrome opens a public page for the runner, refuses
-# what it must and cannot reach a private address either, and that send-shot
-# puts a screenshot into the outbox of the running request and nowhere else.
+# what it must and cannot reach a private address either, that send-shot
+# puts a screenshot into the outbox of the running request and nowhere else,
+# and that send-image does the same for an image of the run that is going on
+# and for no other.
 #
 #   bash runner-net/verify.sh
 #
@@ -13,8 +15,8 @@
 # (agy-verify) with its own networks and volumes, and removes all of that at
 # the end. It does not touch a running agy-bridge project, its images, or the
 # files in ~/.config/agy-bridge. No agy login is needed: agy is never run
-# (the one run that goes through the runner, for send-shot, starts a stand-in
-# written below instead of agy).
+# (the two runs that go through the runner, for send-shot and send-image,
+# start a stand-in written below instead of agy).
 #
 # Each "blocked" check is paired with the same connection from a container
 # without the rules. If even that one fails, the check is reported as SKIP
@@ -84,13 +86,43 @@ expect_blocked() {
 
 mkdir "$WORK/www" "$WORK/github" "$WORK/github-state"
 cp runner/settings.example.json "$WORK/runner-settings.json"
-# What the runner starts in place of agy for the send-shot check: it runs the
+# What the runner starts in place of agy for the send-shot and send-image checks: it runs the
 # commands agy would be asked to run, each as a command of its own, and prints
 # one JSON object the way agy does. It gets no request id from anywhere.
 cat > "$WORK/agy-stand-in" <<'EOF'
 #!/usr/bin/python3 -I
 import json
 import subprocess
+import sys
+import time
+
+BRAIN = "/home/agy/.gemini/antigravity-cli/brain"
+# The send-image check resumes a conversation; the send-shot check does not.
+# Here the stand-in first "generates" two images, the way agy saves them: one
+# in the folder of the conversation that runs, one in another conversation's.
+IMAGE_CASES = [
+    ("new", ["verify-new.jpg"]),
+    ("again", ["verify-new.jpg"]),
+    ("old", ["verify-old.jpg"]),
+    ("other", ["verify-theirs.jpg"]),
+    ("absolute", [BRAIN + "/verify-conv/verify-new.jpg"]),
+    ("relative", ["../verify-other/verify-theirs.jpg"]),
+    ("upload", [".tempmediaStorage/verify-upload.jpg"]),
+    ("settings", ["/home/agy/.gemini/antigravity-cli/settings.json"]),
+    ("option", ["--help"]),
+]
+if "--conversation" in sys.argv:
+    time.sleep(0.1)
+    for folder, name in (("verify-conv", "verify-new.jpg"), ("verify-other", "verify-theirs.jpg")):
+        with open("%s/%s/%s" % (BRAIN, folder, name), "wb") as handle:
+            handle.write(b"\xff\xd8\xff\xe0" + name.encode())
+    lines = []
+    for label, arguments in IMAGE_CASES:
+        done = subprocess.run(["send-image"] + arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
+        first = done.stdout.decode("utf-8", "replace").splitlines()[:1]
+        lines.append("CASE %s exit=%d %s" % (label, done.returncode, first[0] if first else ""))
+    print(json.dumps({"conversation_id": "verify-conv", "status": "completed", "response": "\n".join(lines)}))
+    sys.exit(0)
 
 CASES = [
     ("first", ["verify-shot.png"]),
@@ -729,6 +761,87 @@ else
 fi
 left=$(compose exec -T agy-runner sh -c 'ls -A /work/outbox/verify-send-shot | tr "\n" " "; ls -A /outbox/verify-send-shot | tr "\n" " "' 2>&1 || true)
 if [ "$left" = "verify-shot.png 01-verify-shot.png " ] && [ "$(grep -c '^CASE ' "$WORK/send-shot.log")" -eq 12 ]; then
+  pass "the request's folders hold that one file and nothing else"
+else
+  fail "the request's folders after the run: $left"
+fi
+
+echo "== send-image: an image generated in this run into the outbox of the running request"
+mode=$(compose exec -T agy-runner stat -c '%U:%G %a' /usr/local/bin/send-image)
+if [ "$mode" = "root:root 755" ] && ! compose exec -T agy-runner test -w /usr/local/bin/send-image; then
+  pass "send-image is root-owned, not writable by the runner user"
+else
+  fail "send-image ownership or mode: $mode"
+fi
+out=$(compose exec -T agy-runner send-image verify-new.jpg 2>&1 || true)
+if [ "$out" = "send-image: error: no_request" ]; then
+  pass "outside a run send-image has no request to send to (no_request)"
+else
+  fail "send-image outside a run: $out"
+fi
+planted=$(compose exec -T -w /work -e PYTHONPATH=/work agy-runner sh -c \
+  'echo "raise SystemExit(\"PLANTED CODE RAN\")" > json.py; cp json.py http.py; send-image verify-new.jpg 2>&1; rm -f json.py http.py' || true)
+if echo "$planted" | grep -q 'no_request' && ! echo "$planted" | grep -q 'PLANTED'; then
+  pass "send-image ignores Python files in /work and PYTHONPATH"
+else
+  fail "send-image loaded code from /work or PYTHONPATH"
+fi
+inside=$(compose exec -T agy-runner python3 -c "$ASK_CURRENT" http://127.0.0.1:8765/current/run 2>&1 || true)
+outside=$(docker run --rm --network "${PROJECT}_relay" --entrypoint python3 agy-runner:verify -c "$ASK_CURRENT" \
+  http://agy-runner:8765/current/run 2>&1 || true)
+if echo "$inside" | grep -q '^404 .*"no_request"' && echo "$outside" | grep -q '^404 .*"not_found"'; then
+  pass "the current run is told to the runner's own loopback, not to the relay network"
+else
+  fail "GET /current/run: inside -> $inside, from the relay network -> $outside"
+fi
+# What a conversation folder looks like before the run: an image an earlier
+# request generated, and the copy of something a user attached, one level down.
+compose exec -T agy-runner sh -c 'b=/home/agy/.gemini/antigravity-cli/brain \
+  && mkdir -p "$b/verify-conv/.tempmediaStorage" "$b/verify-other" \
+  && printf "\377\330\377\340verify-old" > "$b/verify-conv/verify-old.jpg" \
+  && printf "\377\330\377\340verify-upload" > "$b/verify-conv/.tempmediaStorage/verify-upload.jpg"' \
+  || fail "could not prepare the conversation folders"
+sleep 1
+# One run through the runner that resumes that conversation. The stand-in for
+# agy saves two new images (one in this conversation's folder, one in
+# another's) and calls send-image nine times.
+RUN_IMAGE='import json, urllib.request, urllib.error
+body = json.dumps({"prompt": "verify", "request_id": "verify-send-image", "conversation_id": "verify-conv"}).encode()
+try:
+    answer = json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8765/run", data=body), timeout=300))
+except urllib.error.HTTPError as error:
+    raise SystemExit("HTTP %d %s" % (error.code, error.read().decode()))
+result = answer["result"]
+print(result.get("response"))
+print("FILES", json.dumps(result.get("files")), json.dumps(result.get("files_rejected")))'
+compose exec -T agy-runner python3 -c "$RUN_IMAGE" > "$WORK/send-image.log" 2>&1 || true
+sed 's/^/      | /' "$WORK/send-image.log" | cut -c1-300
+sent_image() { grep -q "$1" "$WORK/send-image.log"; }
+if sent_image '^CASE new exit=0 send-image: verify-new.jpg (18 bytes) -> outbox/verify-send-image/verify-new.jpg$' \
+  && sent_image '^FILES \[{"name": "01-verify-new.jpg", "size": 18}\] \[\]$'; then
+  pass "send-image copies the image of this run into the running request's outbox, and the runner accepts it for sending"
+else
+  fail "send-image in a run: the image was not copied or not accepted"
+fi
+if sent_image '^CASE again exit=1 send-image: error: exists: verify-new.jpg$'; then
+  pass "a second copy under the same name is refused: nothing is overwritten"
+else
+  fail "send-image overwrote, or did not refuse, an existing file"
+fi
+if sent_image '^CASE old exit=1 send-image: error: not_from_this_request: verify-old.jpg$' \
+  && sent_image '^CASE other exit=1 send-image: error: missing: verify-theirs.jpg$'; then
+  pass "an image of an earlier request and one in another conversation's folder are refused"
+else
+  fail "send-image accepted an image of an earlier request or of another conversation"
+fi
+if [ "$(grep -c '^CASE \(absolute\|relative\|upload\|settings\) exit=1 send-image: error: bad_name: argument 1 is a path: give the file name only' "$WORK/send-image.log")" -eq 4 ] \
+  && sent_image '^CASE option exit=2 usage: send-image '; then
+  pass "paths (the image's own, another conversation's, a folder below, a file elsewhere) and options are refused"
+else
+  fail "send-image accepted a path or an option"
+fi
+left=$(compose exec -T agy-runner sh -c 'ls -A /work/outbox/verify-send-image | tr "\n" " "; ls -A /outbox/verify-send-image | tr "\n" " "' 2>&1 || true)
+if [ "$left" = "verify-new.jpg 01-verify-new.jpg " ] && [ "$(grep -c '^CASE ' "$WORK/send-image.log")" -eq 9 ]; then
   pass "the request's folders hold that one file and nothing else"
 else
   fail "the request's folders after the run: $left"

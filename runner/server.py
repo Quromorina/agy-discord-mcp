@@ -9,6 +9,9 @@ GET /healthz -> 200 {"ok": true}
 GET /current -> 200 {"ok": true, "request_id": str} while a run with an outbox
   folder is going on, for callers on the loopback address only (send-shot);
   404 otherwise
+GET /current/run -> 200 {"ok": true, "request_id": str, "started_ns": int,
+  "conversation_id": str|null} under the same conditions (send-image): when
+  the run started (time.time_ns()) and, for a resumed conversation, which one
 
 Design rules:
 - agy is started with a fixed argument list. No auto-approve flag is ever
@@ -27,6 +30,8 @@ Design rules:
   count) and the accepted ones copied to the outbox volume the bridge reads.
 - Which request is running is told by this process (GET /current), not by
   agy: the send-shot command asks here instead of taking a request id.
+  send-image is also told when the run started and which conversation was
+  resumed, so that it can leave the images of earlier requests alone.
 - Standard library only.
 """
 
@@ -42,6 +47,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY_BYTES = 256 * 1024
@@ -630,10 +636,58 @@ def current_answer(current, client_host):
     return 200, {"ok": True, "request_id": request_id}
 
 
+def current_run_answer(current, client_host):
+    """The answer to GET /current/run: (status, body).
+
+    What /current tells, to the same callers and under the same conditions,
+    plus two things send-image needs and must not take from agy: when this
+    run started (wall clock, ns, taken before agy was started) and the
+    conversation the bridge asked to resume (None for a new one, whose id is
+    known only once agy has ended).
+    """
+    status, body = current_answer(current, client_host)
+    if status != 200:
+        return status, body
+    started_ns = current.get("started_ns")
+    if not started_ns:
+        return 404, {"ok": False, "error": "no_request"}
+    body["started_ns"] = started_ns
+    body["conversation_id"] = current.get("conversation_id")
+    return 200, body
+
+
+class CurrentRun:
+    """What GET /current and GET /current/run tell: the run that holds the lock.
+
+    The handlers run on several threads, so the three values are never
+    written or read one at a time. A run puts one read-only mapping in place
+    (begin) and takes it away (end), each in a single assignment; a reader
+    takes the reference once (get) and answers from that. An answer is then
+    about one run, or about none, also when it overlaps the end of a run or
+    the start of the next.
+    """
+
+    NONE = types.MappingProxyType({})
+
+    def __init__(self):
+        self._run = self.NONE
+
+    def begin(self, request_id, started_ns, conversation_id):
+        self._run = types.MappingProxyType(
+            {"request_id": request_id, "started_ns": started_ns, "conversation_id": conversation_id}
+        )
+
+    def end(self):
+        self._run = self.NONE
+
+    def get(self):
+        return self._run
+
+
 def make_handler(config):
     run_lock = threading.Lock()
     # Set while a run holds run_lock, by the thread that holds it.
-    current = {"request_id": None}
+    current = CurrentRun()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "agy-runner"
@@ -660,7 +714,9 @@ def make_handler(config):
             if self.path == "/healthz":
                 self.reply(200, {"ok": True})
             elif self.path == "/current":
-                self.reply(*current_answer(current, self.client_address[0]))
+                self.reply(*current_answer(current.get(), self.client_address[0]))
+            elif self.path == "/current/run":
+                self.reply(*current_run_answer(current.get(), self.client_address[0]))
             else:
                 self.reply(404, {"ok": False, "error": "not_found"})
 
@@ -688,12 +744,14 @@ def make_handler(config):
                 return
             started = time.monotonic()
             try:
-                current["request_id"] = request_id if config.outbox_dir else None
+                current.begin(
+                    request_id if config.outbox_dir else None, time.time_ns(), conversation_id
+                )
                 status, body, fields = run_agy(
                     config, prompt, conversation_id, self.connection, request_id, attachments
                 )
             finally:
-                current["request_id"] = None
+                current.end()
                 run_lock.release()
             extra = "".join(" %s=%s" % item for item in sorted(fields.items()))
             log(

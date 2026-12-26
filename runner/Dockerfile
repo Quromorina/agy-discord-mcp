@@ -75,6 +75,16 @@ RUN test "$(stat -c '%U:%G %a' /usr/local/bin/send-shot)" = "root:root 755" \
  && test "$(head -n 1 /usr/local/bin/send-shot)" = "#!/usr/bin/python3 -I" \
  && { /usr/local/bin/send-shot 2>&1 || true; } | grep -q "usage: send-shot"
 
+# send-image: the one way an image agy generated gets from agy's folder for
+# the conversation (under /home/agy/.gemini, outside the work folder) into the
+# outbox folder of the request that is running (see send_image.py). It takes
+# file names only, asks the runner which request that is and when it started,
+# leaves the images of earlier requests alone, and never replaces a file.
+COPY --chown=root:root --chmod=0755 send_image.py /usr/local/bin/send-image
+RUN test "$(stat -c '%U:%G %a' /usr/local/bin/send-image)" = "root:root 755" \
+ && test "$(head -n 1 /usr/local/bin/send-image)" = "#!/usr/bin/python3 -I" \
+ && { /usr/local/bin/send-image 2>&1 || true; } | grep -q "usage: send-image"
+
 USER agy
 ENV HOME=/home/agy
 WORKDIR /work

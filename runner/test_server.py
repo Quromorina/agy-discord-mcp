@@ -270,6 +270,154 @@ class RunnerTest(unittest.TestCase):
             self.assertEqual(server.current_answer(current, host), (404, {"ok": False, "error": "not_found"}), host)
         self.assertEqual(server.current_answer({"request_id": None}, "127.0.0.1")[0], 404)
 
+    def test_current_run_adds_the_start_and_the_resumed_conversation(self):
+        none = (404, {"ok": False, "error": "no_request"})
+        self.assertEqual(self.request("GET", "/current/run")[:2], none)
+        self.set_mode("sleep")
+        port = self.start()
+
+        def run(body):
+            marker = os.path.join(self.bin, "started")
+            if os.path.exists(marker):
+                os.unlink(marker)
+            sock = socket.create_connection(("127.0.0.1", port))
+            payload = json.dumps(body).encode()
+            head = "POST /run HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(payload)
+            sock.sendall(head.encode() + payload)
+            pid = self.wait_started()
+            answers = self.request("GET", "/current/run")[:2], self.request("GET", "/current")[:2]
+            sock.close()
+            self.assert_gone(pid)
+            deadline = time.time() + 10
+            while not any("kind=cancelled" in line for line in self.logs):
+                self.assertLess(time.time(), deadline, "run did not end")
+                time.sleep(0.05)
+            self.logs.clear()
+            return answers
+
+        # No outbox volume, or no request id: nothing is told, as for /current.
+        self.assertEqual(run({"prompt": "hi", "request_id": "req-1", "conversation_id": "conv-1"})[0], none)
+        self.config.outbox_dir = os.path.join(self.tmp.name, "shared")
+        os.makedirs(self.config.outbox_dir)
+        self.assertEqual(run({"prompt": "hi", "conversation_id": "conv-1"})[0], none)
+        # A new conversation: its id is not known while the run is going on.
+        before = time.time_ns()
+        (status, body), plain = run({"prompt": "hi", "request_id": "req-2"})
+        after = time.time_ns()
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted(body), ["conversation_id", "ok", "request_id", "started_ns"])
+        self.assertEqual((body["ok"], body["request_id"], body["conversation_id"]), (True, "req-2", None))
+        self.assertIsInstance(body["started_ns"], int)
+        self.assertTrue(before <= body["started_ns"] <= after)
+        # What send-shot is told has not changed.
+        self.assertEqual(plain, (200, {"ok": True, "request_id": "req-2"}))
+        # A resumed one: the id the bridge sent, and a later start.
+        (status, resumed), _ = run({"prompt": "hi", "request_id": "req-3", "conversation_id": "conv-1"})
+        self.assertEqual((status, resumed["request_id"], resumed["conversation_id"]), (200, "req-3", "conv-1"))
+        self.assertGreater(resumed["started_ns"], body["started_ns"])
+        # And not after the run has ended.
+        self.assertEqual(self.request("GET", "/current/run")[:2], none)
+
+    def test_current_run_is_for_loopback_callers_only(self):
+        current = {"request_id": "req-1", "started_ns": 5, "conversation_id": "conv-1"}
+        self.assertEqual(
+            server.current_run_answer(current, "127.0.0.1"),
+            (200, {"ok": True, "request_id": "req-1", "started_ns": 5, "conversation_id": "conv-1"}),
+        )
+        for host in ("172.18.0.3", "10.0.0.2", "192.168.0.10", "8.8.8.8", "::1", "::ffff:127.0.0.1", ""):
+            self.assertEqual(
+                server.current_run_answer(current, host), (404, {"ok": False, "error": "not_found"}), host
+            )
+        for partial in ({"request_id": None, "started_ns": 5}, {"request_id": "req-1"}, {"request_id": "req-1", "started_ns": None}):
+            self.assertEqual(
+                server.current_run_answer(partial, "127.0.0.1"), (404, {"ok": False, "error": "no_request"}), partial
+            )
+
+    def test_current_run_is_one_run_or_none_never_a_mix(self):
+        # What a reader took stays about that run, whatever happens next.
+        current = server.CurrentRun()
+        none = (404, {"ok": False, "error": "no_request"})
+        self.assertEqual(server.current_run_answer(current.get(), "127.0.0.1"), none)
+        current.begin("req-1", 5, "conv-1")
+        taken = current.get()
+        first = (200, {"ok": True, "request_id": "req-1", "started_ns": 5, "conversation_id": "conv-1"})
+        current.end()
+        self.assertEqual(server.current_run_answer(taken, "127.0.0.1"), first)
+        self.assertEqual(server.current_run_answer(current.get(), "127.0.0.1"), none)
+        current.begin("req-2", 9, None)
+        self.assertEqual(server.current_run_answer(taken, "127.0.0.1"), first)
+        self.assertEqual(server.current_answer(taken, "127.0.0.1"), (200, {"ok": True, "request_id": "req-1"}))
+        self.assertEqual(
+            server.current_run_answer(current.get(), "127.0.0.1"),
+            (200, {"ok": True, "request_id": "req-2", "started_ns": 9, "conversation_id": None}),
+        )
+        # And it cannot be changed in place.
+        with self.assertRaises(TypeError):
+            taken["conversation_id"] = None
+        with self.assertRaises(TypeError):
+            current.get()["request_id"] = "req-3"
+
+    def test_current_run_answer_overlapping_the_next_run_is_about_one_run(self):
+        # A GET /current/run is held just after the handler took what is
+        # current. Meanwhile that run ends and another one starts. The answer
+        # must be the first run's three values, not a mix and not half empty.
+        self.config.outbox_dir = os.path.join(self.tmp.name, "shared")
+        os.makedirs(self.config.outbox_dir)
+        self.set_mode("sleep")
+        port = self.start()
+        marker = os.path.join(self.bin, "started")
+
+        def begin(body):
+            if os.path.exists(marker):
+                os.unlink(marker)
+            sock = socket.create_connection(("127.0.0.1", port))
+            payload = json.dumps(body).encode()
+            head = "POST /run HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % len(payload)
+            sock.sendall(head.encode() + payload)
+            return sock, self.wait_started()
+
+        def end(sock, pid):
+            sock.close()
+            self.assert_gone(pid)
+            deadline = time.time() + 10
+            while not any("kind=cancelled" in line for line in self.logs):
+                self.assertLess(time.time(), deadline, "run did not end")
+                time.sleep(0.05)
+            self.logs.clear()
+
+        taken, release, held = threading.Event(), threading.Event(), []
+        original = server.current_run_answer
+
+        def holding(current, client_host):
+            if not held:
+                held.append(current)
+                taken.set()
+                release.wait(30)
+            return original(current, client_host)
+
+        server.current_run_answer = holding
+        self.addCleanup(setattr, server, "current_run_answer", original)
+        self.addCleanup(release.set)
+
+        first = begin({"prompt": "hi", "request_id": "req-1", "conversation_id": "conv-1"})
+        answers = []
+        asker = threading.Thread(target=lambda: answers.append(self.request("GET", "/current/run")[:2]), daemon=True)
+        asker.start()
+        self.assertTrue(taken.wait(30), "the handler did not ask")
+        end(*first)
+        second = begin({"prompt": "hi", "request_id": "req-2"})
+        now = self.request("GET", "/current/run")[:2]
+        release.set()
+        asker.join(30)
+        self.assertFalse(asker.is_alive())
+        end(*second)
+
+        (status, body), = answers
+        self.assertEqual(status, 200)
+        self.assertEqual((body["request_id"], body["conversation_id"]), ("req-1", "conv-1"))
+        self.assertEqual((now[0], now[1]["request_id"], now[1]["conversation_id"]), (200, "req-2", None))
+        self.assertLess(body["started_ns"], now[1]["started_ns"])
+
     def wait_started(self):
         marker = os.path.join(self.bin, "started")
         deadline = time.time() + 10

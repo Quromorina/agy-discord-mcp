@@ -1718,6 +1718,8 @@ class ExampleFiles(unittest.TestCase):
             "command(gh-broker)",
             # Not GitHub's: copies a screenshot into the reply's outbox (runner/send_shot.py).
             "command(send-shot)",
+            # Nor this one: copies an image agy generated in this run (runner/send_image.py).
+            "command(send-image)",
         ])
         self.assertIn("command(git push)", settings["permissions"]["deny"])
         self.assertNotIn("mcpServers", settings)
