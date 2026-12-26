@@ -12,7 +12,18 @@ import {
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type { Access, GroupPolicy, QueuedMessage, StatePaths, ThreadMap } from './types.js'
+import type {
+  Access,
+  BotTurnMap,
+  GroupPolicy,
+  QueuedMessage,
+  StatePaths,
+  ThreadMap,
+} from './types.js'
+
+export const DEFAULT_MAX_BOT_TURNS = 3
+const MAX_BOT_TURNS_CEILING = 100
+const BOT_TURN_CONVERSATIONS_CAP = 1000
 
 // With no argument the paths come from the environment, where the access file
 // and pid file can be placed outside the state directory (a read-only config
@@ -39,6 +50,7 @@ export function getStatePaths(stateDir?: string, env: NodeJS.ProcessEnv = proces
     inboxDir: join(stateDir, 'inbox'),
     queueFile: join(stateDir, 'queue.json'),
     threadsFile: join(stateDir, 'threads.json'),
+    botTurnsFile: join(stateDir, 'bot-turns.json'),
   }
 }
 
@@ -108,7 +120,9 @@ const SNOWFLAKE = /^\d{5,25}$/
 
 function assertSnowflakes(access: Pick<Access, 'channels'>): void {
   for (const [channelId, policy] of Object.entries(access.channels)) {
-    const bad = [channelId, ...policy.allowUsers].filter(id => !SNOWFLAKE.test(id))
+    const bad = [channelId, ...policy.allowUsers, ...(policy.allowBots ?? [])].filter(
+      id => !SNOWFLAKE.test(id),
+    )
     if (bad.length > 0) {
       throw new Error(
         `Refusing to start: access.json has an entry that is not a numeric Discord ID (${bad
@@ -129,12 +143,32 @@ function normalizeChannels(
     if (!policy || typeof policy !== 'object') continue
     normalized[channelId] = {
       requireMention: policy.requireMention ?? true,
-      allowUsers: Array.isArray(policy.allowUsers)
-        ? policy.allowUsers.filter((user): user is string => typeof user === 'string')
-        : [],
+      allowUsers: stringList(policy.allowUsers),
+      // Only carried when present, so files without them load as before.
+      ...(policy.allowBots !== undefined ? { allowBots: stringList(policy.allowBots) } : {}),
+      ...(policy.maxBotTurns !== undefined
+        ? { maxBotTurns: normalizeMaxBotTurns(policy.maxBotTurns) }
+        : {}),
     }
   }
   return normalized
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : []
+}
+
+// Anything but a whole number from 1 to the ceiling falls back to the default
+// rather than switching the limit off.
+function normalizeMaxBotTurns(value: unknown): number {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_BOT_TURNS_CEILING
+    ? value
+    : DEFAULT_MAX_BOT_TURNS
 }
 
 export async function saveAccess(access: Access, paths = getStatePaths()): Promise<void> {
@@ -313,6 +347,79 @@ export async function removeThread(chatId: string, paths = getStatePaths()): Pro
     delete threads[chatId]
     await writeJsonAtomic(paths.threadsFile, threads)
   })
+}
+
+export function loadBotTurns(paths = getStatePaths()): BotTurnMap {
+  const parsed = readJson<BotTurnMap>(paths.botTurnsFile, {})
+  return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+}
+
+// 'run': the request is within the limit and has been counted.
+// 'limit-notify': over the limit, and this is the first refusal of the streak.
+// 'limit': over the limit, already notified. 'duplicate': this message id was
+// counted before (a redelivery); it must not run a second time.
+export type BotTurnDecision = 'run' | 'limit-notify' | 'limit' | 'duplicate'
+
+// Count one bot request against its conversation. Check and write happen
+// under the file lock, so requests arriving together cannot pass the limit,
+// and the count is on disk before the request is queued, so a restart keeps it.
+export async function takeBotTurn(
+  conversationId: string,
+  messageId: string,
+  limit: number,
+  paths = getStatePaths(),
+  now = Date.now(),
+): Promise<BotTurnDecision> {
+  return await withFileLock(paths.botTurnsFile, async () => {
+    const turns = loadBotTurns(paths)
+    const current = turns[conversationId]
+    const entry = {
+      messageIds: stringList(current?.messageIds),
+      notified: current?.notified === true,
+      updatedAt: now,
+    }
+    if (entry.messageIds.includes(messageId)) return 'duplicate'
+
+    let decision: BotTurnDecision
+    if (entry.messageIds.length < limit) {
+      entry.messageIds.push(messageId)
+      decision = 'run'
+    } else if (!entry.notified) {
+      entry.notified = true
+      decision = 'limit-notify'
+    } else {
+      return 'limit'
+    }
+
+    turns[conversationId] = entry
+    await writeJsonAtomic(paths.botTurnsFile, pruneBotTurns(turns))
+    return decision
+  })
+}
+
+// A person posted in the conversation: bots may ask again from zero.
+export async function resetBotTurns(
+  conversationId: string,
+  paths = getStatePaths(),
+): Promise<boolean> {
+  return await withFileLock(paths.botTurnsFile, async () => {
+    const turns = loadBotTurns(paths)
+    if (!(conversationId in turns)) return false
+    delete turns[conversationId]
+    await writeJsonAtomic(paths.botTurnsFile, turns)
+    return true
+  })
+}
+
+// Keep the file bounded. Conversations that reached their limit are kept
+// first, so pruning cannot reopen one that was stopped.
+function pruneBotTurns(turns: BotTurnMap): BotTurnMap {
+  const entries = Object.entries(turns)
+  if (entries.length <= BOT_TURN_CONVERSATIONS_CAP) return turns
+  entries.sort(
+    ([, a], [, b]) => Number(b.notified) - Number(a.notified) || b.updatedAt - a.updatedAt,
+  )
+  return Object.fromEntries(entries.slice(0, BOT_TURN_CONVERSATIONS_CAP))
 }
 
 export function clearStateFile(path: string): void {

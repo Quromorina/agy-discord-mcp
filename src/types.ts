@@ -5,6 +5,12 @@ export type ChunkMode = 'length' | 'newline'
 export type GroupPolicy = {
   requireMention: boolean
   allowUsers: string[]
+  // Bot accounts that may ask in this channel, by explicit mention only.
+  // Absent or empty: every bot is ignored.
+  allowBots?: string[]
+  // How many bot requests in a row one conversation runs before a person has
+  // to post again. Absent: DEFAULT_MAX_BOT_TURNS.
+  maxBotTurns?: number
 }
 
 export type PendingEntry = {
@@ -57,6 +63,8 @@ export type QueuedMessage = {
   source: 'discord'
   attachments: AttachmentMeta[]
   status: 'pending' | 'handled'
+  // Set when the author is an allowlisted bot account, not a person.
+  authorIsBot?: boolean
 }
 
 export type StatePaths = {
@@ -68,6 +76,19 @@ export type StatePaths = {
   inboxDir: string
   queueFile: string
   threadsFile: string
+  botTurnsFile: string
 }
 
 export type ThreadMap = Record<string, string>
+
+// Per conversation (channel or thread id): the bot requests accepted since a
+// person last posted there.
+export type BotTurnEntry = {
+  // Message ids already counted, so a redelivered message is not counted twice.
+  messageIds: string[]
+  // The "limit reached" notice has been posted for this streak.
+  notified: boolean
+  updatedAt: number
+}
+
+export type BotTurnMap = Record<string, BotTurnEntry>

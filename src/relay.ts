@@ -11,6 +11,7 @@ import {
 import {
   controlHelpText,
   formatDuration,
+  isControlCommandText,
   parseControlCommand,
   type ControlCommand,
 } from './control.js'
@@ -146,7 +147,19 @@ export class RelayController {
 
   // Entry point for live inbound messages.
   handle(message: QueuedMessage): void {
-    const command = parseControlCommand(message.content)
+    // Bots never get control commands. The bridge already drops such a
+    // message; if one arrives anyway it is closed out, not run as a prompt.
+    if (message.authorIsBot && isControlCommandText(message.content)) {
+      this.log(`ignored a control command from a bot message=${message.messageId}`)
+      const task = markMessageHandled(message.id, this.paths).then(
+        () => {},
+        () => {},
+      )
+      this.controlTasks.add(task)
+      void task.finally(() => this.controlTasks.delete(task))
+      return
+    }
+    const command = message.authorIsBot ? undefined : parseControlCommand(message.content)
     if (command) {
       const task = this.runControl(command, message).catch(err => {
         this.log(`control command failed: ${errorLabel(err)}`)

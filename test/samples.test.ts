@@ -19,7 +19,20 @@ describe('access.example.json', () => {
     expect(access.dmPolicy).toBe('disabled')
     expect(access.allowUsers).toEqual([])
     const channels = Object.values(access.channels)
-    expect(channels).toEqual([{ requireMention: true, allowUsers: ['<YOUR_DISCORD_USER_ID>'] }])
+    expect(channels).toEqual([
+      { requireMention: true, allowUsers: ['<YOUR_DISCORD_USER_ID>'], allowBots: [], maxBotTurns: 3 },
+    ])
+  })
+
+  it('allows no bots, and a bot ID has to be numeric too', () => {
+    const [policy] = Object.values(access.channels)
+    const withBot = (bot: string) => ({
+      channels: {
+        '123456789012345678': { ...policy, allowUsers: ['111111111111111111'], allowBots: [bot] },
+      },
+    })
+    expect(() => assertStartableAccess(withBot('<ALLOWED_BOT_ID>'))).toThrow(/not a numeric Discord ID/)
+    expect(() => assertStartableAccess(withBot('222222222222222222'))).not.toThrow()
   })
 
   it('cannot be used until both placeholders are replaced', () => {

@@ -5,9 +5,13 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   appendQueuedMessage,
   assertStartableAccess,
+  DEFAULT_MAX_BOT_TURNS,
   getStatePaths,
   liveLockOwner,
   loadAccess,
+  loadBotTurns,
+  resetBotTurns,
+  takeBotTurn,
   markAllPendingHandled,
   markMessageHandled,
   markMessagesHandled,
@@ -83,6 +87,117 @@ describe('loadAccess', () => {
     expect(access.channels.c2).toEqual({ requireMention: false, allowUsers: [] })
     expect(access.channels.c3).toBeUndefined()
     expect(access.channels.c4).toEqual({ requireMention: true, allowUsers: ['u1', 'u2'] })
+  })
+})
+
+describe('allowBots and maxBotTurns in access.json', () => {
+  let dir = ''
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'agy-state-'))
+  })
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  function load(channels: unknown) {
+    const paths = getStatePaths(dir)
+    writeFileSync(paths.accessFile, JSON.stringify({ channels }))
+    return loadAccess(paths).channels
+  }
+
+  it('reads a file without them exactly as before', () => {
+    expect(load({ c1: { requireMention: false, allowUsers: ['u1'] } }).c1).toStrictEqual({
+      requireMention: false,
+      allowUsers: ['u1'],
+    })
+  })
+
+  it('keeps the listed bots and drops entries that are not strings', () => {
+    const channels = load({
+      c1: { allowUsers: ['u1'], allowBots: ['b1', 7, null, 'b2'], maxBotTurns: 5 },
+      c2: { allowUsers: ['u1'], allowBots: 'b1' },
+    })
+    expect(channels.c1).toEqual({
+      requireMention: true,
+      allowUsers: ['u1'],
+      allowBots: ['b1', 'b2'],
+      maxBotTurns: 5,
+    })
+    expect(channels.c2.allowBots).toEqual([])
+  })
+
+  it('falls back to the default limit for a value that is not a whole number from 1 to 100', () => {
+    for (const value of [0, -1, 2.5, 101, '5', null, true]) {
+      expect(load({ c1: { allowUsers: ['u1'], maxBotTurns: value } }).c1.maxBotTurns).toBe(
+        DEFAULT_MAX_BOT_TURNS,
+      )
+    }
+    expect(DEFAULT_MAX_BOT_TURNS).toBe(3)
+  })
+
+  it('refuses to start with a bot ID that is not numeric', () => {
+    const access = (bot: string) => ({
+      channels: { '10001': { requireMention: true, allowUsers: ['20001'], allowBots: [bot] } },
+    })
+    expect(() => assertStartableAccess(access('BOT_ID_HERE'))).toThrow(/not a numeric Discord ID/)
+    expect(() => assertStartableAccess(access('30001'))).not.toThrow()
+  })
+})
+
+describe('bot request count', () => {
+  let dir = ''
+  let paths: ReturnType<typeof getStatePaths>
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'agy-state-'))
+    paths = getStatePaths(dir)
+  })
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('runs up to the limit, notifies once, then stays silent', async () => {
+    const results = []
+    for (const id of ['m1', 'm2', 'm3', 'm4', 'm5']) {
+      results.push(await takeBotTurn('chan', id, 2, paths))
+    }
+    expect(results).toEqual(['run', 'run', 'limit-notify', 'limit', 'limit'])
+    expect(loadBotTurns(paths).chan.messageIds).toEqual(['m1', 'm2'])
+  })
+
+  it('does not pass the limit under concurrent calls', async () => {
+    const results = await Promise.all(
+      Array.from({ length: 10 }, (_, index) => takeBotTurn('chan', `m${index}`, 3, paths)),
+    )
+    expect(results.filter(result => result === 'run')).toHaveLength(3)
+    expect(results.filter(result => result === 'limit-notify')).toHaveLength(1)
+  })
+
+  it('reports a message it already counted, without counting it again', async () => {
+    expect(await takeBotTurn('chan', 'm1', 3, paths)).toBe('run')
+    expect(await takeBotTurn('chan', 'm1', 3, paths)).toBe('duplicate')
+    expect(loadBotTurns(paths).chan.messageIds).toEqual(['m1'])
+  })
+
+  it('counts conversations separately and resets only the one asked for', async () => {
+    await takeBotTurn('chan', 'm1', 1, paths)
+    await takeBotTurn('thread', 't1', 1, paths)
+    expect(await resetBotTurns('chan', paths)).toBe(true)
+    expect(await resetBotTurns('chan', paths)).toBe(false)
+    expect(await takeBotTurn('chan', 'm2', 1, paths)).toBe('run')
+    expect(await takeBotTurn('thread', 't2', 1, paths)).toBe('limit-notify')
+  })
+
+  it('reads the count back from disk, and treats a damaged entry as empty', async () => {
+    await takeBotTurn('chan', 'm1', 2, paths)
+    expect(existsSync(paths.botTurnsFile)).toBe(true)
+    expect(await takeBotTurn('chan', 'm2', 2, getStatePaths(dir))).toBe('run')
+    expect(await takeBotTurn('chan', 'm3', 2, getStatePaths(dir))).toBe('limit-notify')
+
+    writeFileSync(paths.botTurnsFile, JSON.stringify({ chan: { messageIds: 'x' }, other: 5 }))
+    expect(await takeBotTurn('other', 'm1', 1, paths)).toBe('run')
+    expect(await takeBotTurn('chan', 'm1', 1, paths)).toBe('run')
   })
 })
 

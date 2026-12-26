@@ -20,13 +20,18 @@ import {
   type Message,
 } from 'discord.js'
 import { sanitizeOneLine, splitDiscordText } from './chunk.js'
+import { isControlCommandText } from './control.js'
 import { generatedImagesDir } from './images.js'
 import {
   appendQueuedMessage,
+  DEFAULT_MAX_BOT_TURNS,
   liveLockOwner,
   loadAccess,
   pruneExpiredPending,
+  readQueue,
+  resetBotTurns,
   saveAccess,
+  takeBotTurn,
 } from './state.js'
 import type {
   Access,
@@ -41,6 +46,10 @@ const RECENT_SENT_CAP = 200
 const MENTION_PATTERN_MAX_LENGTH = 128
 const MENTION_PATTERN_TEXT_LIMIT = 512
 const APPROVAL_CONFIRM_MAX_ATTEMPTS = 5
+
+export function botLimitNotice(limit: number): string {
+  return `Bot からの依頼が ${limit} 回続いたため、ここで止めます。人が投稿すると、また受け付けます。`
+}
 
 export type DiscordBridgeEvents = {
   message: [QueuedMessage]
@@ -80,11 +89,7 @@ export class DiscordBridge extends EventEmitter {
     })
 
     this.client.on(Events.MessageCreate, message => {
-      if (message.author.bot) return
-      if (this.relayOwner() !== undefined) return
-      this.handleInbound(message).catch(err => {
-        process.stderr.write(`discord bridge: inbound handling failed: ${err}\n`)
-      })
+      void this.receive(message)
     })
 
     this.client.on(Events.Error, err => {
@@ -139,6 +144,9 @@ export class DiscordBridge extends EventEmitter {
 
     const sentIds: string[] = []
     const replyMode = access.replyToMode ?? 'first'
+    // A reply to a bot's request does not ping that bot: a ping is what many
+    // bots answer to, and two bots answering each other's pings never stop.
+    const pingAuthor = params.replyTo == null || !this.isBotRequest(params.replyTo)
 
     for (let i = 0; i < chunks.length; i += 1) {
       const shouldReply =
@@ -146,8 +154,9 @@ export class DiscordBridge extends EventEmitter {
       const sent = await channel.send({
         content: chunks[i],
         // The text comes from agy: it must not be able to ping users, roles
-        // or @everyone. Only the author of the message being answered is pinged.
-        allowedMentions: { parse: [], repliedUser: true },
+        // or @everyone. Only the author of the message being answered is
+        // pinged, and only when that author is a person.
+        allowedMentions: { parse: [], repliedUser: pingAuthor },
         ...(i === 0 && files.length + attachments.length > 0
           ? { files: [...files, ...attachments] }
           : {}),
@@ -239,9 +248,36 @@ export class DiscordBridge extends EventEmitter {
     }
   }
 
+  // Every inbound Discord message enters here, in relay and MCP mode alike.
+  async receive(message: Message): Promise<void> {
+    if (this.relayOwner() !== undefined) return
+    try {
+      await this.handleInbound(message)
+    } catch (err) {
+      process.stderr.write(`discord bridge: inbound handling failed: ${err}\n`)
+    }
+  }
+
   private async handleInbound(message: Message): Promise<void> {
     const gate = await this.gate(message)
     if (gate.action === 'drop') return
+
+    if (gate.action === 'bot-limit') {
+      process.stderr.write(
+        `discord bridge: bot request limit (${gate.limit}) reached in ${message.channelId}\n`,
+      )
+      // A plain message, not a reply, with no mentions: nothing here may ping
+      // the bot that was stopped, or anyone else.
+      if ('send' in message.channel) {
+        await message.channel
+          .send({ content: botLimitNotice(gate.limit), allowedMentions: { parse: [] } })
+          .then(sent => this.noteSent(sent.id))
+          .catch(err => {
+            process.stderr.write(`discord bridge: failed to send bot limit notice: ${err}\n`)
+          })
+      }
+      return
+    }
 
     if (gate.action === 'pair') {
       const lead = gate.isResend ? 'Still pending' : 'Pairing required'
@@ -276,11 +312,19 @@ export class DiscordBridge extends EventEmitter {
     | { action: 'deliver'; access: ReturnType<typeof loadAccess> }
     | { action: 'drop' }
     | { action: 'pair'; code: string; isResend: boolean }
+    | { action: 'bot-limit'; limit: number }
   > {
     const access = loadAccess(this.paths)
+    const senderId = message.author.id
+
+    // Bots, webhooks and this bot's own posts never reach the rules for
+    // people below: no pairing, no allowUsers, no reply-as-mention.
+    if (message.author.bot || message.webhookId != null || senderId === this.client.user?.id) {
+      return await this.gateBot(message, access)
+    }
+
     if (pruneExpiredPending(access)) await saveAccess(access, this.paths)
 
-    const senderId = message.author.id
     const isDm = message.channel.type === ChannelType.DM
 
     if (isDm) {
@@ -316,12 +360,65 @@ export class DiscordBridge extends EventEmitter {
     if (channelGateDecision(access, channelId, senderId) === 'drop') {
       return { action: 'drop' }
     }
+    // An allowed person posted in this conversation (addressed to the bot or
+    // not): bots may ask again from zero.
+    await resetBotTurns(message.channelId, this.paths).catch(err => {
+      process.stderr.write(`discord bridge: failed to reset the bot request count: ${err}\n`)
+    })
     const policy = access.channels[channelId]
     if (policy?.requireMention && !(await this.isMentioned(message, access.mentionPatterns))) {
       return { action: 'drop' }
     }
 
     return { action: 'deliver', access }
+  }
+
+  private async gateBot(
+    message: Message,
+    access: Access,
+  ): Promise<
+    | { action: 'deliver'; access: Access }
+    | { action: 'drop' }
+    | { action: 'bot-limit'; limit: number }
+  > {
+    const channelId = this.policyChannelId(message)
+    const decision = botGateDecision(access, {
+      selfId: this.client.user?.id,
+      authorId: message.author.id,
+      isWebhook: message.webhookId != null,
+      isDm:
+        message.channel.type === ChannelType.DM || message.channel.type === ChannelType.GroupDM,
+      channelId,
+      content: message.content,
+    })
+    if (decision === 'drop') return { action: 'drop' }
+
+    // Counted per conversation: a thread has its own count. The count is
+    // taken here, once, before the message is queued; nothing downstream
+    // (queue, relay, MCP polling) counts again.
+    const limit = access.channels[channelId]?.maxBotTurns ?? DEFAULT_MAX_BOT_TURNS
+    let turn: Awaited<ReturnType<typeof takeBotTurn>>
+    try {
+      turn = await takeBotTurn(message.channelId, message.id, limit, this.paths)
+    } catch (err) {
+      // Without a stored count there is no limit, so the request is dropped.
+      process.stderr.write(`discord bridge: bot request count unavailable, dropping: ${err}\n`)
+      return { action: 'drop' }
+    }
+    if (turn === 'run') return { action: 'deliver', access }
+    if (turn === 'limit-notify') return { action: 'bot-limit', limit }
+    return { action: 'drop' }
+  }
+
+  // True when the message being answered is a queued request from a bot.
+  private isBotRequest(messageId: string): boolean {
+    try {
+      return readQueue(this.paths).some(
+        item => item.messageId === messageId && item.authorIsBot === true,
+      )
+    } catch {
+      return false
+    }
   }
 
   private async isMentioned(message: Message, patterns: string[] | undefined): Promise<boolean> {
@@ -370,6 +467,7 @@ export class DiscordBridge extends EventEmitter {
       source: 'discord',
       attachments,
       status: 'pending',
+      ...(message.author.bot ? { authorIsBot: true } : {}),
     }
   }
 
@@ -614,6 +712,40 @@ export function channelGateDecision(
   if (!policy) return 'drop'
   if (!policy.allowUsers.includes(senderId)) return 'drop'
   return 'pass'
+}
+
+// Pure inbound decision for a message whose author is a bot (or a webhook, or
+// this bot itself). 'pass' means the channel lists that bot in allowBots and
+// the text addresses this bot by an explicit mention; the caller still applies
+// the per-conversation request limit. allowUsers is never consulted, so a bot
+// ID placed there by mistake admits nothing, and requireMention=false does not
+// lift the mention requirement.
+export function botGateDecision(
+  access: Pick<Access, 'channels'>,
+  input: {
+    selfId: string | undefined
+    authorId: string
+    isWebhook: boolean
+    isDm: boolean
+    channelId: string
+    content: string
+  },
+): 'drop' | 'pass' {
+  if (!input.selfId || input.authorId === input.selfId) return 'drop'
+  if (input.isWebhook || input.isDm) return 'drop'
+  const policy = access.channels[input.channelId]
+  if (!policy?.allowBots?.includes(input.authorId)) return 'drop'
+  if (!hasExplicitMention(input.content, input.selfId)) return 'drop'
+  // Bots get no relay commands, and a command must not run as a prompt either.
+  if (isControlCommandText(input.content)) return 'drop'
+  return 'pass'
+}
+
+// The mention written out in the message text: <@ID> or <@!ID>. The ping
+// Discord adds to a reply, role mentions, @everyone and mentionPatterns are
+// not in the text in this form and do not count.
+export function hasExplicitMention(content: string, selfId: string): boolean {
+  return content.includes(`<@${selfId}>`) || content.includes(`<@!${selfId}>`)
 }
 
 // Pure MCP write-path allowlist check, mirroring fetchAllowedChannelWithAccess.

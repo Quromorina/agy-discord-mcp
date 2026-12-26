@@ -6,7 +6,9 @@
       "requireMention": true,
       "allowUsers": [
         "<YOUR_DISCORD_USER_ID>"
-      ]
+      ],
+      "allowBots": [],
+      "maxBotTurns": 3
     }
   },
   "pending": {}
