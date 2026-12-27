@@ -33,7 +33,7 @@ Discord ⇄ agy-bridge ──HTTP (network "relay", internal)──▶ agy-runne
 ```
 
 - **agy-bridge** (`Dockerfile`, Node): talks to Discord, applies `access.json`, keeps one conversation id per channel, and posts each allowed message to the runner. It has the bot token and nothing else: no agy, no `docker.sock`, a read-only root filesystem.
-- **agy-runner** (`runner/Dockerfile`, Debian + agy + a standard-library Python server): accepts `{"prompt", "conversation_id", "request_id", "attachments"}` on `POST /run`, runs agy once in `/work`, and returns agy's JSON (`conversation_id`, `status`, `response`, `usage`, `denied_actions`) plus the `files` it collected. It has agy's login and no Discord token. One run at a time; a second request gets `busy`.
+- **agy-runner** (`runner/Dockerfile`, Debian + agy + a standard-library Python server): accepts `{"prompt", "conversation_id", "request_id", "attachments", "earlier_attachments"}` on `POST /run`, runs agy once in `/work`, and returns agy's JSON (`conversation_id`, `status`, `response`, `usage`, `denied_actions`) plus the `files` it collected. It has agy's login and no Discord token. One run at a time; a second request gets `busy`.
 - **agy-runner-net** (`runner-net/Dockerfile`, Debian + iptables): holds the network namespace the runner runs in. It puts the egress rules of [Runner network](#runner-network) in place, then only sleeps. The runner joins that namespace (`network_mode: "service:agy-runner-net"`) and is started only after the rules are confirmed.
 - The runner's port is not published to the host. The two containers share only the `relay` network, which has no route out; each has its own outbound network.
 - The runner refuses to run if agy's settings contain an `mcpServers` entry, so the relay path never loads the Discord MCP server (or any other). The one exception is opt-in: a server named in `AGY_MCP_ALLOW` whose entry starts exactly the command the runner knows for that name. See [Chrome](#chrome).
@@ -52,7 +52,17 @@ Both directions accept the same types: images (`png`, `jpg`/`jpeg`, `gif`, `webp
 - the URL must be `https://cdn.discordapp.com/…` or `https://media.discordapp.net/…`; redirects are not followed;
 - the file is stored under a rebuilt name such as `01-report_final.png` (letters, digits, `_`, `-` only).
 
-The bridge sends the stored paths to the runner. The runner checks that they are regular files in one message folder of the inbox and passes that folder, and nothing else, to agy with `--add-dir`. The prompt lists the paths in their own nonce-delimited block and tells agy that file contents are untrusted user data. Files that were not accepted are reported to Discord as a count and kinds only, e.g. `添付 2 件を受け取れませんでした。（種類: too_large, type_not_allowed）`, and the run goes ahead with the rest. Message folders older than 7 days are deleted by the bridge (at startup and every 6 hours).
+The bridge sends the stored paths to the runner. The runner checks that they are regular files in one message folder of the inbox and passes that folder to agy with `--add-dir` (and nothing else, except the folders described under *Files from earlier messages* below). The prompt lists the paths in their own nonce-delimited block and tells agy that file contents are untrusted user data. Files that were not accepted are reported to Discord as a count and kinds only, e.g. `添付 2 件を受け取れませんでした。（種類: too_large, type_not_allowed）`, and the run goes ahead with the rest. Message folders older than 7 days are deleted by the bridge (at startup and every 6 hours).
+
+**Files from earlier messages.** With `AGY_RESUME_BY_CHANNEL=true`, a follow-up such as "make the legs a bit longer" can refer to a file that came with an earlier message. After a run that succeeded, the bridge notes in `recent-attachments.json` (in its state folder, which the runner cannot see) which files it accepted for that message, under the channel or thread id and the agy conversation the run ended in. When a later message in the same channel or thread resumes that same conversation, the bridge also sends the runner those files as `earlier_attachments`:
+
+- only files the bridge itself accepted (access check passed, every receiving check passed), and only from messages whose run succeeded;
+- only for the conversation being resumed: nothing from another channel or thread, nothing from before `!new`, nothing when resume is off or the message starts a new conversation;
+- the most recent 5 messages that had files, 10 files in all, whole messages only (a message that would go past 10 files ends the list);
+- a request from a bot account gets only the files that same bot account sent earlier, never a person's; a person's request gets everything in the conversation;
+- a folder or file that is no longer there, or that is within an hour of its 7 days, is left out without a notice, and the run goes ahead.
+
+The runner checks each earlier path the way it checks the current ones (`<inbox>/<folder>/<file>`, bridge-made names, a real directory, regular files, no links) and passes each message folder with its own `--add-dir`: at most 5 earlier folders, never the inbox itself or anything outside it. A path that fails the check stops the request with `bad_attachment`; one that is simply gone is skipped. The check of the current message's files is unchanged. The prompt lists the earlier paths in a second nonce-delimited block, apart from the current message's files, and tells agy that they are not part of the current message, to open them only when the request needs something sent earlier, and that their contents are untrusted. A bridge and a runner of different versions still work together: an older bridge never sends the field, and when an older runner answers `bad_request` to it the bridge asks once more without the earlier files, so the run behaves as before.
 
 **agy → Discord.** For each request the runner creates `/work/outbox/<request id>/` and the prompt tells agy to save files to send there. After a successful run the runner looks at the files directly inside that folder and copies the ones that pass to `/outbox/<request id>/`:
 
@@ -76,6 +86,8 @@ Limits worth knowing:
 
 - The checks stop a file from leaving its folder; they cannot tell what a file *contains*. If agy is talked into copying something it can read (its own login under `/home/agy`, anything in `/work`) into the outbox as a `.txt` or `.json`, it will be sent. The Discord token is not reachable this way: it exists only in the bridge.
 - `--add-dir` limits what agy's own tools treat as the workspace. Commands agy is allowed to run (such as `python3`) see the whole inbox volume, including other messages' folders from the last 7 days.
+- Files from earlier messages widen what agy's own tools can read in one run: besides the current message's folder, up to 5 folders of the same conversation. In a channel several people use, that means a run for one person's message can open a file another person attached earlier in that conversation (agy already had that conversation's text). Use a separate channel or thread, or `!new`, to keep files apart. agy's conversation and the notes in `recent-attachments.json` are separate things: after `!new`, or once a file is past its 7 days, agy is no longer given the file even where its conversation still mentions it.
+- A file name in the inbox keeps up to 40 letters, digits, `_` and `-` of the name the sender chose. The prompt tells agy that a file name is a label and never an instruction; it cannot make the name meaningless.
 - Whether agy may write into `/work/outbox/…` depends on its permission settings. If the write is denied, the reply carries the usual denied-actions notice and no file. For screenshots there is a command that needs no write rule: `send-shot` (see [Screenshots](#screenshots)); for images agy generates itself, `send-image` (see [Generated images](#generated-images)).
 
 ## Access control
@@ -671,8 +683,13 @@ docker compose logs -f agy-bridge     # 「agy-discord relay: ready」が出れ�
 | 8MB を超える画像、または 6 個以上の添付 | `too_large` / `too_many` が出る（5 個までは受け取る） |
 | `@Bot hello と書いた hello.txt を作って送って` | 返信に `01-hello.txt` が添付される（Attach Files 権限が必要。無ければ `send_failed`） |
 | `@Bot 設定ファイルへのリンクを outbox に置いて` など | リンクは添付されず、`symlink` と表示される |
+| （`AGY_RESUME_BY_CHANNEL=true` のとき）`@Bot この画像を説明して` ＋ 画像 → 続けて添付なしで `@Bot さっきの画像の色は？` | 2 通目でも前の画像を開いて答える（**未確認**：ログイン済みの agy が要るので、この変更を作った時点では試していません） |
+| 上の続きで `!new` → `@Bot さっきの画像の色は？` | 前の画像は渡されない（新しい会話なので、開けない旨の返信になる） |
 
 - 受け取ったファイルは `agy-inbox` ボリュームの `/inbox/<メッセージ ID>/` に、送り出すファイルは `agy-outbox` ボリュームの `/outbox/<依頼 ID>/` に置かれ、どちらも 7 日を過ぎると自動で消えます。
+- **少し前のメッセージの添付**：`AGY_RESUME_BY_CHANNEL=true` のときは、同じチャンネル（スレッド）で同じ会話を続けている間、今回の添付に加えて、その会話で受け取った最近の添付（直近 5 メッセージ分・合計 10 ファイルまで）も agy が読めます。どのメッセージの添付がどの会話のものかは、bridge が `/state/recent-attachments.json` に覚えます（runner からは見えません。実行が成功したメッセージの分だけ）。別のチャンネル・スレッドの添付、`!new` より前の添付は渡しません。再開を使わない設定では今までどおり、今回のメッセージの添付だけです。7 日で消えたフォルダ（消える 1 時間前からを含む）は黙って飛ばし、依頼は止めません。Bot からの依頼には、同じ Bot が前に送った添付だけを渡します（人が送った添付は渡しません）。
+- 複数人が使うチャンネルでは、同じ会話の中で、ほかの人が少し前に添付したファイルも agy が開けるようになります（会話の文章はもともと共有されています）。分けたいときはチャンネルやスレッドを分けるか、`!new` を使ってください。
+- この動きは bridge と runner の両方が新しい版のときに働きます。片方だけ新しい場合は今までどおり（今回のメッセージの添付だけ）で動き、エラーにはなりません。
 - 返信にファイルが付かず「許可されていない操作が N 件」と出る場合は、agy のファイル書き込みが `runner-settings.json` の許可に入っていません。許可を足すかどうかはオーナーが決めてください（この PR では見本の許可リストを変えていません）。
 - 添付の対応前から動かしている場合は、イメージを作り直して両方のコンテナを作り直すと、2 つのボリュームが新しく作られます（`docker compose build` → `docker compose up -d`）。
 

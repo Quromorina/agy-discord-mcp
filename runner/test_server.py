@@ -562,6 +562,141 @@ class FilesTest(unittest.TestCase):
             self.assertEqual((status, payload.get("error")), (400, "bad_request"), body)
         self.assertEqual(self.calls(), [])
 
+    # Discord -> agy: files of earlier messages of the resumed conversation
+
+    def test_adds_the_folders_of_earlier_messages_after_this_one(self):
+        now = self.put(os.path.join(self.inbox, "300"), "01-now.png", PNG)
+        before = self.put(os.path.join(self.inbox, "200"), "01-before.png", PNG)
+        older = [
+            self.put(os.path.join(self.inbox, "100"), "01-a.txt"),
+            self.put(os.path.join(self.inbox, "100"), "02-b.txt"),
+        ]
+        self.put(os.path.join(self.inbox, "999"), "01-not-named.txt")
+        status, _ = self.run_request(
+            conversation_id="c1", attachments=[now], earlier_attachments=[before] + older
+        )
+        self.assertEqual(status, 200)
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(
+            argv[4:],
+            [
+                "--conversation", "c1",
+                "--add-dir", os.path.join(self.inbox, "300"),
+                "--add-dir", os.path.join(self.inbox, "200"),
+                "--add-dir", os.path.join(self.inbox, "100"),
+                "-p", "hi",
+            ],
+        )
+        self.assertIn("earlier_dirs=2", self.logs[-1])
+        self.assertIn("files_in=1", self.logs[-1])
+
+    def test_earlier_files_alone_are_enough_and_a_folder_is_added_once(self):
+        before = self.put(os.path.join(self.inbox, "200"), "01-before.png", PNG)
+        status, _ = self.run_request(conversation_id="c1", earlier_attachments=[before])
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.calls()[0]["argv"][6:], ["--add-dir", os.path.join(self.inbox, "200"), "-p", "hi"]
+        )
+        self.assertNotIn("files_in=", self.logs[-1])
+        # The same folder named both ways is still one --add-dir.
+        status, _ = self.run_request(
+            conversation_id="c1", attachments=[before], earlier_attachments=[before]
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(self.calls()[1]["argv"].count("--add-dir"), 1)
+
+    def test_earlier_folders_and_files_that_are_gone_are_left_out_and_the_run_goes_on(self):
+        kept = self.put(os.path.join(self.inbox, "200"), "01-kept.txt")
+        status, _ = self.run_request(
+            conversation_id="c1",
+            earlier_attachments=[
+                os.path.join(self.inbox, "100", "01-gone.txt"),
+                kept,
+                os.path.join(self.inbox, "200", "02-gone.txt"),
+            ],
+        )
+        self.assertEqual(status, 200)
+        argv = self.calls()[0]["argv"]
+        self.assertEqual(argv[6:], ["--add-dir", os.path.join(self.inbox, "200"), "-p", "hi"])
+        # A folder that is there but has none of the named files is not added.
+        os.makedirs(os.path.join(self.inbox, "300"))
+        status, _ = self.run_request(
+            conversation_id="c1",
+            earlier_attachments=[os.path.join(self.inbox, "300", "01-gone.txt")],
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("--add-dir", self.calls()[1]["argv"])
+        self.assertNotIn("earlier_dirs", self.logs[-1])
+
+    def test_refuses_earlier_paths_that_are_not_bridge_made_inbox_files(self):
+        folder = os.path.join(self.inbox, "111")
+        good = self.put(folder, "01-a.txt")
+        os.symlink(self.secret, os.path.join(folder, "02-link.txt"))
+        os.symlink(self.home, os.path.join(self.inbox, "333"))
+        self.put(self.home, "01-c.txt")
+        os.makedirs(os.path.join(folder, "03-dir.txt"))
+        six = [self.put(os.path.join(self.inbox, "444"), "0%d-f.txt" % n) for n in range(1, 7)]
+        six_folders = [self.put(os.path.join(self.inbox, "5%d" % n), "01-f.txt") for n in range(6)]
+        bad = [
+            [self.secret],
+            [self.home],
+            [folder],
+            [folder + "/"],
+            [self.inbox],
+            [self.inbox + "/"],
+            ["/"],
+            [os.path.join(self.inbox, "..", "secret.txt")],
+            [os.path.join(folder, "..", "..", "secret.txt")],
+            [os.path.join(self.inbox, "..", "inbox", "111", "01-a.txt")],
+            [os.path.join(self.inbox, ".", "01-a.txt")],
+            [os.path.join(folder, "02-link.txt")],
+            [os.path.join(self.inbox, "333", "01-c.txt")],
+            [os.path.join(folder, "03-dir.txt")],
+            [os.path.join(folder, "sub", "01-a.txt")],
+            [os.path.join(folder, "--yolo.txt")],
+            [good, good],
+            [good, self.secret],
+            ["--add-dir=/"],
+            six,
+            six_folders,
+        ]
+        for paths in bad:
+            status, payload = self.run_request(conversation_id="c1", earlier_attachments=paths)
+            self.assertEqual((status, payload.get("error")), (400, "bad_attachment"), paths)
+        for body in (
+            {"conversation_id": "c1", "earlier_attachments": [good] * 11},
+            {"conversation_id": "c1", "earlier_attachments": "x"},
+            {"conversation_id": "c1", "earlier_attachments": [5]},
+            {"conversation_id": "c1", "earlier_attachments": {"a": 1}},
+            # A new conversation has no earlier messages.
+            {"earlier_attachments": [good]},
+        ):
+            status, payload = self.run_request(**body)
+            self.assertEqual((status, payload.get("error")), (400, "bad_request"), body)
+        self.assertEqual(self.calls(), [])
+
+    def test_earlier_files_do_not_loosen_the_check_of_this_message(self):
+        good = self.put(os.path.join(self.inbox, "111"), "01-a.txt")
+        other = self.put(os.path.join(self.inbox, "222"), "01-b.txt")
+        for paths in (
+            [os.path.join(self.inbox, "111", "missing.txt")],
+            [os.path.join(self.inbox, "999", "01-gone.txt")],
+            [good, other],
+            [self.secret],
+        ):
+            status, payload = self.run_request(
+                conversation_id="c1", attachments=paths, earlier_attachments=[other]
+            )
+            self.assertEqual((status, payload.get("error")), (400, "bad_attachment"), paths)
+        self.assertEqual(self.calls(), [])
+
+    def test_earlier_files_need_the_inbox_volume(self):
+        good = self.put(os.path.join(self.inbox, "111"), "01-a.txt")
+        self.config.inbox_dir = None
+        status, payload = self.run_request(conversation_id="c1", earlier_attachments=[good])
+        self.assertEqual((status, payload.get("error")), (400, "bad_attachment"))
+        self.assertEqual(self.calls(), [])
+
     # agy -> Discord
 
     def test_collects_regular_files_from_the_request_outbox(self):
@@ -727,6 +862,15 @@ class FileHelpersTest(unittest.TestCase):
             server.build_args(config, "p", "c1", "/inbox/1")[5:],
             ["--conversation", "c1", "--add-dir", "/inbox/1", "-p", "p"],
         )
+
+
+    def test_each_folder_gets_its_own_add_dir(self):
+        config = server.Config({"HOME": "/tmp", "AGY_COMMAND": "agy", "AGY_TIMEOUT_SEC": "5"})
+        self.assertEqual(
+            server.build_args(config, "p", "c1", ["/inbox/2", "/inbox/1"])[5:],
+            ["--conversation", "c1", "--add-dir", "/inbox/2", "--add-dir", "/inbox/1", "-p", "p"],
+        )
+        self.assertNotIn("--add-dir", server.build_args(config, "p", "c1", []))
 
 
 class BuildArgsTest(unittest.TestCase):

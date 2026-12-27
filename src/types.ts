@@ -77,6 +77,7 @@ export type StatePaths = {
   queueFile: string
   threadsFile: string
   botTurnsFile: string
+  recentAttachmentsFile: string
 }
 
 export type ThreadMap = Record<string, string>
@@ -92,3 +93,22 @@ export type BotTurnEntry = {
 }
 
 export type BotTurnMap = Record<string, BotTurnEntry>
+
+// The accepted attachments of one earlier message: where they are in the
+// shared inbox (folder and file names the bridge made) and who sent them.
+export type RecentAttachmentEntry = {
+  messageId: string
+  userId: string
+  dir: string
+  files: string[]
+  at: number
+}
+
+// Per channel or thread id: the agy conversation the entries were given to.
+// Entries are only ever handed to a run that resumes that same conversation.
+export type RecentAttachments = {
+  conversationId: string
+  entries: RecentAttachmentEntry[]
+}
+
+export type RecentAttachmentMap = Record<string, RecentAttachments>

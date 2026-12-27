@@ -7,6 +7,10 @@ export const MAX_FILE_BYTES = 8 * 1024 * 1024
 export const MAX_FILES = 5
 export const MAX_OUTBOUND_TOTAL_BYTES = 8 * 1024 * 1024
 export const INBOX_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+// Attachments of earlier messages of the same conversation that a run may be
+// given besides its own: from how many messages, and how many files in all.
+export const MAX_EARLIER_MESSAGES = 5
+export const MAX_EARLIER_FILES = 10
 const DOWNLOAD_TIMEOUT_MS = 30_000
 
 // Attachment URLs are only ever fetched from Discord's own CDN.
