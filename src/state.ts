@@ -12,11 +12,20 @@ import {
 import { randomUUID } from 'node:crypto'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import {
+  INBOX_MAX_AGE_MS,
+  MAX_EARLIER_MESSAGES,
+  MAX_FILES,
+  SAFE_DIR_NAME,
+  SAFE_FILE_NAME,
+} from './attachments.js'
 import type {
   Access,
   BotTurnMap,
   GroupPolicy,
   QueuedMessage,
+  RecentAttachmentEntry,
+  RecentAttachmentMap,
   StatePaths,
   ThreadMap,
 } from './types.js'
@@ -24,6 +33,7 @@ import type {
 export const DEFAULT_MAX_BOT_TURNS = 3
 const MAX_BOT_TURNS_CEILING = 100
 const BOT_TURN_CONVERSATIONS_CAP = 1000
+const RECENT_ATTACHMENT_CHATS_CAP = 1000
 
 // With no argument the paths come from the environment, where the access file
 // and pid file can be placed outside the state directory (a read-only config
@@ -51,6 +61,7 @@ export function getStatePaths(stateDir?: string, env: NodeJS.ProcessEnv = proces
     queueFile: join(stateDir, 'queue.json'),
     threadsFile: join(stateDir, 'threads.json'),
     botTurnsFile: join(stateDir, 'bot-turns.json'),
+    recentAttachmentsFile: join(stateDir, 'recent-attachments.json'),
   }
 }
 
@@ -347,6 +358,114 @@ export async function removeThread(chatId: string, paths = getStatePaths()): Pro
     delete threads[chatId]
     await writeJsonAtomic(paths.threadsFile, threads)
   })
+}
+
+// The attachments earlier messages of this chat gave to one agy conversation,
+// oldest first. Empty unless the chat's record is about exactly that
+// conversation. Every value is checked again on the way out: the names must
+// be ones the bridge makes, whatever the file on disk says.
+export function loadRecentAttachments(
+  chatId: string,
+  conversationId: string,
+  paths = getStatePaths(),
+  now = Date.now(),
+): RecentAttachmentEntry[] {
+  const record = readRecentAttachments(paths)[chatId]
+  if (!record || record.conversationId !== conversationId) return []
+  return cleanRecentEntries(record.entries, now)
+}
+
+// Called after a run that ended in `conversationId`. The chat's record is
+// kept only when it is about that conversation, or about the one this run
+// resumed (`resumed`) and so continued; otherwise it starts empty. `entry`,
+// the attachments accepted for this run's message, is then added.
+export async function recordRecentAttachments(
+  chatId: string,
+  run: { resumed?: string; conversationId: string; entry?: RecentAttachmentEntry },
+  paths = getStatePaths(),
+  now = Date.now(),
+): Promise<void> {
+  await withFileLock(paths.recentAttachmentsFile, async () => {
+    const map = readRecentAttachments(paths)
+    const record = map[chatId]
+    if (!record && !run.entry) return
+    const same =
+      record !== undefined &&
+      (record.conversationId === run.conversationId ||
+        (run.resumed !== undefined && record.conversationId === run.resumed))
+    const entries = [
+      ...(same ? cleanRecentEntries(record.entries, now) : []).filter(
+        item => item.dir !== run.entry?.dir,
+      ),
+      ...(run.entry ? [run.entry] : []),
+    ]
+    const kept = cleanRecentEntries(entries, now).slice(-MAX_EARLIER_MESSAGES)
+    if (kept.length > 0) map[chatId] = { conversationId: run.conversationId, entries: kept }
+    else delete map[chatId]
+    await writeJsonAtomic(paths.recentAttachmentsFile, pruneRecentAttachments(map))
+  })
+}
+
+export async function forgetRecentAttachments(
+  chatId: string,
+  paths = getStatePaths(),
+): Promise<void> {
+  await withFileLock(paths.recentAttachmentsFile, async () => {
+    const map = readRecentAttachments(paths)
+    if (!(chatId in map)) return
+    delete map[chatId]
+    await writeJsonAtomic(paths.recentAttachmentsFile, map)
+  })
+}
+
+function readRecentAttachments(paths: StatePaths): RecentAttachmentMap {
+  const parsed = readJson<unknown>(paths.recentAttachmentsFile, {})
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+  // No inherited keys: a chat id is looked up by name.
+  const map: RecentAttachmentMap = Object.create(null)
+  for (const [chatId, value] of Object.entries(parsed)) {
+    const record = value as { conversationId?: unknown; entries?: unknown } | null
+    if (!record || typeof record.conversationId !== 'string') continue
+    if (!Array.isArray(record.entries)) continue
+    map[chatId] = {
+      conversationId: record.conversationId,
+      entries: record.entries as RecentAttachmentEntry[],
+    }
+  }
+  return map
+}
+
+// Well-formed entries that are not past the inbox's 7 days, oldest first.
+function cleanRecentEntries(entries: unknown[], now: number): RecentAttachmentEntry[] {
+  const out: RecentAttachmentEntry[] = []
+  for (const item of entries) {
+    const entry = item as Partial<RecentAttachmentEntry> | null
+    if (!entry || typeof entry !== 'object') continue
+    if (typeof entry.messageId !== 'string' || typeof entry.userId !== 'string') continue
+    if (typeof entry.dir !== 'string' || !SAFE_DIR_NAME.test(entry.dir)) continue
+    if (typeof entry.at !== 'number' || !Number.isFinite(entry.at)) continue
+    if (entry.at < now - INBOX_MAX_AGE_MS) continue
+    const files = stringList(entry.files).filter(name => SAFE_FILE_NAME.test(name))
+    if (files.length === 0 || files.length > MAX_FILES) continue
+    out.push({
+      messageId: entry.messageId,
+      userId: entry.userId,
+      dir: entry.dir,
+      files: [...new Set(files)],
+      at: entry.at,
+    })
+  }
+  return out.sort((a, b) => a.at - b.at)
+}
+
+// Keep the file bounded: the chats that got attachments most recently stay.
+function pruneRecentAttachments(map: RecentAttachmentMap): RecentAttachmentMap {
+  const chats = Object.entries(map)
+  if (chats.length <= RECENT_ATTACHMENT_CHATS_CAP) return map
+  const latest = (record: RecentAttachmentMap[string]): number =>
+    Math.max(0, ...record.entries.map(entry => (typeof entry?.at === 'number' ? entry.at : 0)))
+  chats.sort(([, a], [, b]) => latest(b) - latest(a))
+  return Object.fromEntries(chats.slice(0, RECENT_ATTACHMENT_CHATS_CAP))
 }
 
 export function loadBotTurns(paths = getStatePaths()): BotTurnMap {

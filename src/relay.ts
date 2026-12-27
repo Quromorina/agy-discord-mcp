@@ -494,8 +494,14 @@ export async function runRelay(): Promise<void> {
 
   const lock = acquireProcessLock(paths.botPidFile, LABEL)
   const bridge = new DiscordBridge(token, paths)
-  const files = new FileExchange(fileExchangeOptionsFromEnv())
-  const runnerOptions = { ...runnerOptionsFromEnv(), outbound: files.outboundEnabled }
+  const fileOptions = fileExchangeOptionsFromEnv()
+  const files = new FileExchange(fileOptions)
+  const runnerOptions = {
+    ...runnerOptionsFromEnv(),
+    outbound: files.outboundEnabled,
+    // Lets a resumed conversation reach the attachments of its recent messages.
+    inboxDir: fileOptions.inboxDir,
+  }
   const runner = new HttpAgyRunner(runnerOptions, paths)
   const relay = new RelayController(
     bridge,

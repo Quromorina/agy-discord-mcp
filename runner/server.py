@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """agy-runner: a tiny HTTP front for one headless agy run at a time.
 
-POST /run  {"prompt": str, "conversation_id": str?, "request_id": str?, "attachments": [path]?}
+POST /run  {"prompt": str, "conversation_id": str?, "request_id": str?, "attachments": [path]?,
+            "earlier_attachments": [path]?}
   -> 200 {"ok": true, "result": {conversation_id, status, response, usage, denied_actions,
                                  files, files_rejected}}
   -> 4xx/5xx {"ok": false, "error": "<kind>"}
@@ -25,6 +26,10 @@ Design rules:
   by default.
 - Attachments from the bridge are paths inside the read-only inbox volume;
   only the one message folder they live in is added to agy's workspace.
+  "earlier_attachments" are files of earlier messages of the conversation
+  being resumed (the bridge decides which): each is checked the same way and
+  its message folder added too, a few folders at most. The inbox itself, or
+  anything outside it, is never added.
 - Files agy wants to send back must be regular files directly inside
   <workdir>/outbox/<request_id>/. They are checked (no links, type, size,
   count) and the accepted ones copied to the outbox volume the bridge reads.
@@ -62,6 +67,10 @@ REQUEST_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 SAFE_DIR_NAME = REQUEST_ID
 SAFE_FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[a-z0-9]{1,8}$")
 MAX_FILES = 5
+# Attachments of earlier messages of the resumed conversation: how many
+# message folders, and how many files in all, one run may be given.
+MAX_EARLIER_FOLDERS = 5
+MAX_EARLIER_FILES = 10
 MAX_OUTBOUND_TOTAL_BYTES = 8 * 1024 * 1024
 OUTBOX_MAX_AGE_SEC = 7 * 24 * 60 * 60
 OUTBOX_STAGING = "outbox"
@@ -159,7 +168,10 @@ def log(line):
 
 
 def build_args(config, prompt, conversation_id=None, add_dir=None):
-    """The complete agy command line. The prompt is the value of -p, last."""
+    """The complete agy command line. The prompt is the value of -p, last.
+
+    add_dir is one folder or a list of folders; each gets its own --add-dir.
+    """
     args = [
         config.command,
         "--output-format",
@@ -171,8 +183,8 @@ def build_args(config, prompt, conversation_id=None, add_dir=None):
         args += ["--model", config.model]
     if conversation_id:
         args += ["--conversation", conversation_id]
-    if add_dir:
-        args += ["--add-dir", add_dir]
+    for folder in [add_dir] if isinstance(add_dir, str) else (add_dir or []):
+        args += ["--add-dir", folder]
     for arg in args:
         if any(arg.startswith(flag) for flag in FORBIDDEN_FLAGS):
             raise ValueError("refusing auto-approve flag")
@@ -222,11 +234,14 @@ def settings_problem(config):
 
 
 def parse_request(raw):
-    """Returns (prompt, conversation_id, request_id, attachments) or raises ValueError."""
+    """Returns (prompt, conversation_id, request_id, attachments, earlier_attachments)
+    or raises ValueError."""
     data = json.loads(raw.decode("utf-8"))
     if not isinstance(data, dict):
         raise ValueError("body")
-    unknown = set(data) - {"prompt", "conversation_id", "request_id", "attachments"}
+    unknown = set(data) - {
+        "prompt", "conversation_id", "request_id", "attachments", "earlier_attachments"
+    }
     if unknown:
         raise ValueError("unknown field")
     prompt = data.get("prompt")
@@ -249,7 +264,32 @@ def parse_request(raw):
         raise ValueError("attachments")
     if not all(isinstance(path, str) for path in attachments):
         raise ValueError("attachments")
-    return prompt, conversation_id, request_id, attachments
+    earlier = data.get("earlier_attachments")
+    if earlier is None:
+        earlier = []
+    if not isinstance(earlier, list) or len(earlier) > MAX_EARLIER_FILES:
+        raise ValueError("earlier_attachments")
+    if not all(isinstance(path, str) for path in earlier):
+        raise ValueError("earlier_attachments")
+    # Files of earlier messages belong to a conversation that is being
+    # resumed. A new conversation has no earlier messages.
+    if earlier and conversation_id is None:
+        raise ValueError("earlier_attachments")
+    return prompt, conversation_id, request_id, attachments, earlier
+
+
+def inbox_folder_name(config, path):
+    """The message folder name of <inbox>/<folder>/<file>, by the text alone.
+
+    Both names must be ones the bridge makes; anything else raises ValueError.
+    """
+    prefix = config.inbox_dir + "/"
+    if not path.startswith(prefix):
+        raise ValueError("outside inbox")
+    parts = path[len(prefix):].split("/")
+    if len(parts) != 2 or not SAFE_DIR_NAME.match(parts[0]) or not SAFE_FILE_NAME.match(parts[1]):
+        raise ValueError("path shape")
+    return parts[0]
 
 
 def attachment_dir(config, paths):
@@ -262,15 +302,9 @@ def attachment_dir(config, paths):
         return None
     if not config.inbox_dir or len(paths) > MAX_FILES:
         raise ValueError("attachments")
-    prefix = config.inbox_dir + "/"
     folders = set()
     for path in paths:
-        if not path.startswith(prefix):
-            raise ValueError("outside inbox")
-        parts = path[len(prefix):].split("/")
-        if len(parts) != 2 or not SAFE_DIR_NAME.match(parts[0]) or not SAFE_FILE_NAME.match(parts[1]):
-            raise ValueError("path shape")
-        folders.add(parts[0])
+        folders.add(inbox_folder_name(config, path))
     if len(folders) != 1:
         raise ValueError("more than one folder")
     folder = os.path.join(config.inbox_dir, folders.pop())
@@ -283,6 +317,51 @@ def attachment_dir(config, paths):
     except OSError:
         raise ValueError("missing")
     return folder
+
+
+def earlier_attachment_dirs(config, paths):
+    """The inbox folders of earlier messages whose files are given, in order.
+
+    The paths are checked like the ones of the current message: each must be
+    <inbox>/<folder>/<file> with bridge-made names, a regular file in a real
+    directory, at most MAX_FILES per folder and MAX_EARLIER_FOLDERS folders.
+    Anything else raises ValueError. One thing differs: a folder or file that
+    is no longer there (the bridge removes folders after 7 days) is left out
+    without an error, and a folder with no file left is not returned.
+    """
+    if not paths:
+        return []
+    if not config.inbox_dir or len(paths) > MAX_EARLIER_FILES:
+        raise ValueError("earlier attachments")
+    by_folder = {}
+    for path in paths:
+        by_folder.setdefault(inbox_folder_name(config, path), []).append(path)
+    if len(by_folder) > MAX_EARLIER_FOLDERS:
+        raise ValueError("too many folders")
+    folders = []
+    for name, files in by_folder.items():
+        if len(files) > MAX_FILES or len(set(files)) != len(files):
+            raise ValueError("files in one folder")
+        folder = os.path.join(config.inbox_dir, name)
+        try:
+            if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                raise ValueError("folder")
+            found = 0
+            for path in files:
+                try:
+                    mode = os.lstat(path).st_mode
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(mode):
+                    raise ValueError("file")
+                found += 1
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise ValueError("unreadable")
+        if found:
+            folders.append(folder)
+    return folders
 
 
 def extension_of(name):
@@ -530,13 +609,24 @@ def drain(stream, limit, sink):
     stream.close()
 
 
-def run_agy(config, prompt, conversation_id, connection=None, request_id=None, attachments=None):
+def run_agy(
+    config,
+    prompt,
+    conversation_id,
+    connection=None,
+    request_id=None,
+    attachments=None,
+    earlier_attachments=None,
+):
     """Run agy once. Returns (http_status, body_dict, log_fields)."""
     problem = settings_problem(config)
     if problem:
         return 503, {"ok": False, "error": problem}, {}
     try:
         add_dir = attachment_dir(config, attachments or [])
+        earlier_dirs = earlier_attachment_dirs(config, earlier_attachments or [])
+        if earlier_dirs and not conversation_id:
+            raise ValueError("earlier attachments without a conversation")
     except ValueError:
         return 400, {"ok": False, "error": "bad_attachment"}, {}
 
@@ -546,7 +636,9 @@ def run_agy(config, prompt, conversation_id, connection=None, request_id=None, a
     collect = prepare_outbox(config, request_id)
 
     try:
-        args = build_args(config, prompt, conversation_id, add_dir)
+        # The folder of this message first, then earlier ones, each once.
+        add_dirs = list(dict.fromkeys(([add_dir] if add_dir else []) + earlier_dirs))
+        args = build_args(config, prompt, conversation_id, add_dirs)
         proc = subprocess.Popen(
             args,
             cwd=config.workdir,
@@ -618,6 +710,8 @@ def run_agy(config, prompt, conversation_id, connection=None, request_id=None, a
         fields["files_refused"] = len(result["files_rejected"])
     if attachments:
         fields["files_in"] = len(attachments)
+    if earlier_dirs:
+        fields["earlier_dirs"] = len(earlier_dirs)
     return 200, {"ok": True, "result": result}, fields
 
 
@@ -732,7 +826,7 @@ def make_handler(config):
                 self.reply(400, {"ok": False, "error": "bad_request"})
                 return
             try:
-                prompt, conversation_id, request_id, attachments = parse_request(
+                prompt, conversation_id, request_id, attachments, earlier = parse_request(
                     self.rfile.read(length)
                 )
             except (ValueError, UnicodeDecodeError):
@@ -748,7 +842,8 @@ def make_handler(config):
                     request_id if config.outbox_dir else None, time.time_ns(), conversation_id
                 )
                 status, body, fields = run_agy(
-                    config, prompt, conversation_id, self.connection, request_id, attachments
+                    config, prompt, conversation_id, self.connection, request_id, attachments,
+                    earlier,
                 )
             finally:
                 current.end()

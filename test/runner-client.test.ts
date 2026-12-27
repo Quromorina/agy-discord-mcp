@@ -1,4 +1,12 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -10,8 +18,11 @@ import {
   runnerOptionsFromEnv,
   validateRunnerUrl,
 } from '../src/runner-client.js'
-import { getStatePaths, loadThreads, saveThread } from '../src/state.js'
+import { getStatePaths, loadRecentAttachments, loadThreads, saveThread } from '../src/state.js'
 import type { QueuedMessage, StatePaths } from '../src/types.js'
+
+// Links need no special rights here, and paths are the ones the prompt lists.
+const posix = process.platform !== 'win32'
 
 type Handler = (body: any, req: IncomingMessage, res: ServerResponse) => void
 
@@ -259,6 +270,300 @@ describe('HttpAgyRunner', () => {
         fetch(input, { ...init, signal: AbortSignal.any([init!.signal!, AbortSignal.timeout(200)]) }),
     )
     expect(await kindOf(client.runForMessage(message()))).toBe('unreachable')
+  })
+
+  describe('attachments of earlier messages', () => {
+    const START = Date.parse('2026-12-27T00:00:00Z')
+    const HOUR = 60 * 60 * 1000
+    let inbox = ''
+    let clock = START
+
+    beforeEach(() => {
+      inbox = join(dir, 'inbox')
+      mkdirSync(inbox)
+      clock = START
+    })
+
+    const client = (extra: Partial<{ resumeByChannel: boolean; inboxDir: string }> = {}) =>
+      new HttpAgyRunner(
+        {
+          runnerUrl: url,
+          timeoutMs: 60_000,
+          resumeByChannel: true,
+          inboxDir: inbox,
+          now: () => clock,
+          ...extra,
+        },
+        paths,
+      )
+
+    // What FileExchange.receive leaves behind for one message.
+    function received(messageId: string, names: string[]) {
+      mkdirSync(join(inbox, messageId), { recursive: true })
+      return names.map(name => {
+        const path = join(inbox, messageId, name)
+        writeFileSync(path, 'x')
+        return { path, name, kind: 'image' as const, size: 1 }
+      })
+    }
+
+    // One message with attachments, sent a minute after the one before.
+    async function send(
+      runner: HttpAgyRunner,
+      messageId: string,
+      names: string[],
+      extra: Partial<QueuedMessage> = {},
+    ) {
+      clock += 60_000
+      const attachments = received(messageId, names)
+      await runner.runForMessage(message({ id: messageId, messageId, ...extra }), { attachments })
+      return attachments.map(file => file.path)
+    }
+
+    async function followUp(runner: HttpAgyRunner, extra: Partial<QueuedMessage> = {}) {
+      clock += 60_000
+      await runner.runForMessage(message({ id: 'next', messageId: '999', ...extra }))
+      return requests.at(-1)!.body
+    }
+
+    it('gives a follow-up without files the files of the message before, apart from its own', async () => {
+      const runner = client()
+      const first = await send(runner, '100', ['01-cat.png', '02-notes.txt'])
+      expect(requests[0].body.earlier_attachments).toBeUndefined()
+      expect(requests[0].body.prompt).not.toContain('DISCORD_EARLIER_ATTACHMENTS')
+
+      const body = await followUp(runner)
+      expect(body.conversation_id).toBe('conv-1')
+      expect(body.attachments).toBeUndefined()
+      expect(body.earlier_attachments).toEqual(first)
+      expect(body.prompt).toContain('- attachment_count: 0 (none available to you)')
+      // The prompt lists only "/" paths, which is what the containers have.
+      if (posix) {
+        expect(body.prompt).toContain('- earlier_attachment_count: 2 ')
+        expect(body.prompt).toMatch(
+          /<<<DISCORD_EARLIER_ATTACHMENTS \w+>>>\n\S+\/100\/01-cat\.png\n\S+\/100\/02-notes\.txt\n<<<END_/,
+        )
+      }
+      expect(body.prompt).not.toMatch(/<<<DISCORD_ATTACHMENTS /)
+    })
+
+    it('keeps the files of this message and the earlier ones in separate lists, newest first', async () => {
+      const runner = client()
+      const first = await send(runner, '100', ['01-a.png'])
+      const second = await send(runner, '200', ['01-b.png'])
+      expect(requests[1].body.attachments).toEqual(second)
+      expect(requests[1].body.earlier_attachments).toEqual(first)
+
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toEqual([...second, ...first])
+    })
+
+    it('never gives one channel or thread the files of another', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      // Another chat, even one whose saved conversation has the same id.
+      await saveThread('other', 'conv-1', paths)
+      const body = await followUp(runner, { chatId: 'other' })
+      expect(body.conversation_id).toBe('conv-1')
+      expect(body.earlier_attachments).toBeUndefined()
+      expect(body.prompt).not.toContain('/100/')
+    })
+
+    it('gives nothing when the chat now resumes a different conversation', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      await saveThread('chan', 'conv-elsewhere', paths)
+      const body = await followUp(runner)
+      expect(body.conversation_id).toBe('conv-elsewhere')
+      expect(body.earlier_attachments).toBeUndefined()
+    })
+
+    it('gives nothing after !new, also for files sent before it', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      await runner.forgetThread('chan')
+      expect(loadRecentAttachments('chan', 'conv-1', paths, clock)).toEqual([])
+
+      // The first message after !new starts a conversation: nothing earlier.
+      const fresh = await followUp(runner)
+      expect(fresh.conversation_id).toBeUndefined()
+      expect(fresh.earlier_attachments).toBeUndefined()
+      // And the one after it resumes that conversation, which never had them.
+      const body = await followUp(runner, { id: 'later', messageId: '1000' })
+      expect(body.conversation_id).toBe('conv-1')
+      expect(body.earlier_attachments).toBeUndefined()
+    })
+
+    it('neither remembers nor gives anything when resume is off', async () => {
+      const runner = client({ resumeByChannel: false })
+      await send(runner, '100', ['01-a.png'])
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toBeUndefined()
+      expect(existsSync(paths.recentAttachmentsFile)).toBe(false)
+
+      // Turning resume on later does not bring those files back.
+      expect((await followUp(client())).earlier_attachments).toBeUndefined()
+    })
+
+    it('does not remember the files of a run that failed', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      handler = fail(502, { ok: false, error: 'agy_exit' })
+      clock += 60_000
+      const attachments = received('200', ['01-b.png'])
+      await kindOf(
+        runner.runForMessage(message({ id: '200', messageId: '200' }), { attachments }),
+      )
+      handler = ok({ conversation_id: 'conv-1', response: 'ok' })
+      expect((await followUp(runner)).earlier_attachments).toEqual([join(inbox, '100', '01-a.png')])
+    })
+
+    it('stops at five messages', async () => {
+      const runner = client()
+      for (const id of ['100', '200', '300', '400', '500', '600', '700']) {
+        await send(runner, id, ['01-a.png'])
+      }
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toEqual(
+        ['700', '600', '500', '400', '300'].map(id => join(inbox, id, '01-a.png')),
+      )
+    })
+
+    it('stops at ten files, taking whole messages only', async () => {
+      const runner = client()
+      const names = ['01-a.png', '02-b.png', '03-c.png', '04-d.png']
+      for (const id of ['100', '200', '300']) await send(runner, id, names)
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toEqual(
+        ['300', '200'].flatMap(id => names.map(name => join(inbox, id, name))),
+      )
+    })
+
+    it('skips a folder or file that is gone, and still runs', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      await send(runner, '200', ['01-b.png', '02-c.png'])
+      rmSync(join(inbox, '100'), { recursive: true })
+      rmSync(join(inbox, '200', '01-b.png'))
+
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toEqual([join(inbox, '200', '02-c.png')])
+
+      rmSync(join(inbox, '200'), { recursive: true })
+      const none = await followUp(runner, { id: 'later', messageId: '1000' })
+      expect(none.earlier_attachments).toBeUndefined()
+      expect(none.prompt).not.toContain('DISCORD_EARLIER_ATTACHMENTS')
+    })
+
+    it.runIf(posix)('skips a folder or file that has become a link', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      await send(runner, '200', ['01-b.png', '02-c.png'])
+      await send(runner, '300', ['01-d.png'])
+      rmSync(join(inbox, '100'), { recursive: true })
+      symlinkSync(dir, join(inbox, '100'))
+      rmSync(join(inbox, '200', '01-b.png'))
+      symlinkSync(paths.threadsFile, join(inbox, '200', '01-b.png'))
+      rmSync(join(inbox, '300', '01-d.png'))
+      symlinkSync(paths.threadsFile, join(inbox, '300', '01-d.png'))
+
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toEqual([join(inbox, '200', '02-c.png')])
+    })
+
+    it('leaves out a folder that is about to be removed, or already past its 7 days', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      const folderTime = (ms: number) => utimesSync(join(inbox, '100'), ms / 1000, ms / 1000)
+
+      folderTime(clock - 7 * 24 * HOUR + 2 * HOUR)
+      expect((await followUp(runner)).earlier_attachments).toHaveLength(1)
+      folderTime(clock - 7 * 24 * HOUR + HOUR / 2)
+      expect((await followUp(runner)).earlier_attachments).toBeUndefined()
+
+      // The note itself also ends after 7 days, whatever is on disk.
+      folderTime(clock)
+      clock += 8 * 24 * HOUR
+      expect((await followUp(runner)).earlier_attachments).toBeUndefined()
+    })
+
+    it("gives a bot's request only what the same bot sent, and a person's request everything", async () => {
+      const runner = client()
+      const person = await send(runner, '100', ['01-person.png'])
+      const bot = await send(runner, '200', ['01-bot.png'], { userId: 'bot-1', authorIsBot: true })
+      // The bot's own message got nothing of the person's.
+      expect(requests[1].body.earlier_attachments).toBeUndefined()
+      await send(runner, '300', ['01-other.png'], { userId: 'bot-2', authorIsBot: true })
+
+      const fromBot = await followUp(runner, { userId: 'bot-1', authorIsBot: true })
+      expect(fromBot.earlier_attachments).toEqual(bot)
+      expect(fromBot.prompt).not.toContain('01-person.png')
+      expect(fromBot.prompt).not.toContain('01-other.png')
+
+      const fromPerson = await followUp(runner, { id: 'later', messageId: '1000' })
+      expect(fromPerson.earlier_attachments).toEqual([
+        join(inbox, '300', '01-other.png'),
+        ...bot,
+        ...person,
+      ])
+    })
+
+    it('asks an older runner again without the earlier files', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      // A runner from before the field: any unknown field is a bad request.
+      handler = (body, req, res) =>
+        'earlier_attachments' in body
+          ? fail(400, { ok: false, error: 'bad_request' })(body, req, res)
+          : ok({ conversation_id: 'conv-1', response: 'still works' })(body, req, res)
+
+      clock += 60_000
+      const result = await runner.runForMessage(message({ id: 'next', messageId: '999' }))
+      expect(result.text).toBe('still works')
+      expect(requests).toHaveLength(3)
+      expect(requests[1].body.earlier_attachments).toHaveLength(1)
+      expect(Object.keys(requests[2].body).sort()).toEqual(['conversation_id', 'prompt'])
+      expect(requests[2].body.prompt).not.toContain('/100/')
+      expect(requests[2].body.prompt).not.toContain('EARLIER')
+    })
+
+    it('does not ask twice when there was nothing earlier to leave out', async () => {
+      handler = fail(400, { ok: false, error: 'bad_request' })
+      expect(await kindOf(client().runForMessage(message()))).toBe('bad_request')
+      expect(requests).toHaveLength(1)
+    })
+
+    it('takes no folder or file name from the notes that the bridge would not make', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      const entry = (dir: string, files: unknown) => ({
+        messageId: dir,
+        userId: 'u1',
+        dir,
+        files,
+        at: clock,
+      })
+      writeFileSync(
+        paths.recentAttachmentsFile,
+        JSON.stringify({
+          chan: {
+            conversationId: 'conv-1',
+            entries: [
+              entry('..', ['threads.json']),
+              entry('.', ['01-a.png']),
+              entry('100/..', ['01-a.png']),
+              entry('100', ['../../threads.json', '/etc/passwd', 'no-extension', 5]),
+              entry('100', 'x'),
+              null,
+              'x',
+            ],
+          },
+          ['__proto__']: { conversationId: 'conv-1', entries: [entry('100', ['01-a.png'])] },
+        }),
+      )
+      expect((await followUp(runner)).earlier_attachments).toBeUndefined()
+      expect((await followUp(runner, { chatId: '__proto__' })).earlier_attachments).toBeUndefined()
+    })
   })
 })
 
