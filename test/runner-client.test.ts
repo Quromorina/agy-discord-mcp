@@ -21,6 +21,9 @@ import {
 import { getStatePaths, loadRecentAttachments, loadThreads, saveThread } from '../src/state.js'
 import type { QueuedMessage, StatePaths } from '../src/types.js'
 
+// Links need no special rights here, and paths are the ones the prompt lists.
+const posix = process.platform !== 'win32'
+
 type Handler = (body: any, req: IncomingMessage, res: ServerResponse) => void
 
 function message(extra: Partial<QueuedMessage> = {}): QueuedMessage {
@@ -334,10 +337,13 @@ describe('HttpAgyRunner', () => {
       expect(body.attachments).toBeUndefined()
       expect(body.earlier_attachments).toEqual(first)
       expect(body.prompt).toContain('- attachment_count: 0 (none available to you)')
-      expect(body.prompt).toContain('- earlier_attachment_count: 2 ')
-      expect(body.prompt).toMatch(
-        /<<<DISCORD_EARLIER_ATTACHMENTS \w+>>>\n\S+\/100\/01-cat\.png\n\S+\/100\/02-notes\.txt\n<<<END_/,
-      )
+      // The prompt lists only "/" paths, which is what the containers have.
+      if (posix) {
+        expect(body.prompt).toContain('- earlier_attachment_count: 2 ')
+        expect(body.prompt).toMatch(
+          /<<<DISCORD_EARLIER_ATTACHMENTS \w+>>>\n\S+\/100\/01-cat\.png\n\S+\/100\/02-notes\.txt\n<<<END_/,
+        )
+      }
       expect(body.prompt).not.toMatch(/<<<DISCORD_ATTACHMENTS /)
     })
 
@@ -433,18 +439,12 @@ describe('HttpAgyRunner', () => {
       )
     })
 
-    it('skips what is gone or no longer a plain folder or file, and still runs', async () => {
+    it('skips a folder or file that is gone, and still runs', async () => {
       const runner = client()
       await send(runner, '100', ['01-a.png'])
       await send(runner, '200', ['01-b.png', '02-c.png'])
-      await send(runner, '300', ['01-d.png'])
-      await send(runner, '400', ['01-e.png'])
       rmSync(join(inbox, '100'), { recursive: true })
       rmSync(join(inbox, '200', '01-b.png'))
-      rmSync(join(inbox, '300'), { recursive: true })
-      symlinkSync(dir, join(inbox, '300'))
-      rmSync(join(inbox, '400', '01-e.png'))
-      symlinkSync(paths.threadsFile, join(inbox, '400', '01-e.png'))
 
       const body = await followUp(runner)
       expect(body.earlier_attachments).toEqual([join(inbox, '200', '02-c.png')])
@@ -453,6 +453,22 @@ describe('HttpAgyRunner', () => {
       const none = await followUp(runner, { id: 'later', messageId: '1000' })
       expect(none.earlier_attachments).toBeUndefined()
       expect(none.prompt).not.toContain('DISCORD_EARLIER_ATTACHMENTS')
+    })
+
+    it.runIf(posix)('skips a folder or file that has become a link', async () => {
+      const runner = client()
+      await send(runner, '100', ['01-a.png'])
+      await send(runner, '200', ['01-b.png', '02-c.png'])
+      await send(runner, '300', ['01-d.png'])
+      rmSync(join(inbox, '100'), { recursive: true })
+      symlinkSync(dir, join(inbox, '100'))
+      rmSync(join(inbox, '200', '01-b.png'))
+      symlinkSync(paths.threadsFile, join(inbox, '200', '01-b.png'))
+      rmSync(join(inbox, '300', '01-d.png'))
+      symlinkSync(paths.threadsFile, join(inbox, '300', '01-d.png'))
+
+      const body = await followUp(runner)
+      expect(body.earlier_attachments).toEqual([join(inbox, '200', '02-c.png')])
     })
 
     it('leaves out a folder that is about to be removed, or already past its 7 days', async () => {

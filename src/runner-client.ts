@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { promises as fs } from 'node:fs'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import {
   INBOX_MAX_AGE_MS,
   isRejectKind,
@@ -290,7 +290,7 @@ export class HttpAgyRunner {
   ): RecentAttachmentEntry | undefined {
     const dir = inboxDirName(message)
     if (!SAFE_DIR_NAME.test(dir)) return undefined
-    const prefix = `${join(inboxDir, dir)}/`
+    const prefix = join(inboxDir, dir) + sep
     const files = attachmentPaths
       .filter(path => path.startsWith(prefix))
       .map(path => path.slice(prefix.length))
