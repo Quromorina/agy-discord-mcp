@@ -25,6 +25,7 @@ const IMAGE_TYPES: Record<string, string> = {
   gif: 'image/gif',
   webp: 'image/webp',
 }
+const IMAGE_CONTENT_TYPES = new Set(Object.values(IMAGE_TYPES))
 
 const TEXT_EXTENSIONS = new Set([
   'txt',
@@ -96,7 +97,10 @@ export function kindFromExtension(name: string): FileKind | undefined {
   return undefined
 }
 
-// Inbound: the extension and the Content-Type Discord reported must agree.
+// Inbound: the extension and the Content-Type Discord reported must name the
+// same kind. Two different image formats are let through (Discord has reported
+// "image/webp" for a ".png" upload whose bytes were PNG): the downloaded bytes
+// then decide the format, see imageFormatOf. Text types are judged as before.
 export function classifyAttachment(
   name: string,
   contentType: string | undefined,
@@ -105,7 +109,7 @@ export function classifyAttachment(
   const type = (contentType ?? '').split(';')[0]?.trim().toLowerCase() ?? ''
   if (!kind || !type) return undefined
   const ext = extensionOf(name)
-  if (kind === 'image') return type === IMAGE_TYPES[ext] ? 'image' : undefined
+  if (kind === 'image') return IMAGE_CONTENT_TYPES.has(type) ? 'image' : undefined
   if (type.startsWith('text/') || TEXT_APPLICATION_TYPES.has(type)) return 'text'
   // ".ts" is commonly labelled as an MPEG transport stream. The content check
   // below still requires it to be plain UTF-8 text.
@@ -113,20 +117,41 @@ export function classifyAttachment(
   return undefined
 }
 
+export type ImageFormat = 'png' | 'jpg' | 'gif' | 'webp'
+
+// The image format the leading bytes are the signature of, if any.
+export function imageFormatOf(data: Uint8Array): ImageFormat | undefined {
+  const starts = (...bytes: number[]) => bytes.every((byte, i) => data[i] === byte)
+  if (starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)) return 'png'
+  if (starts(0xff, 0xd8, 0xff)) return 'jpg'
+  if (starts(0x47, 0x49, 0x46, 0x38) && (data[4] === 0x37 || data[4] === 0x39) && data[5] === 0x61) {
+    return 'gif'
+  }
+  if (starts(0x52, 0x49, 0x46, 0x46) && Buffer.from(data.subarray(8, 12)).toString('latin1') === 'WEBP') {
+    return 'webp'
+  }
+  return undefined
+}
+
+// The name with the extension of the format the bytes really are. A name
+// whose extension already means that format ("jpeg" for jpg) is kept.
+function nameForImageFormat(name: string, format: ImageFormat): string {
+  if (IMAGE_TYPES[extensionOf(name)] === IMAGE_TYPES[format]) return name
+  return `${name.slice(0, name.lastIndexOf('.'))}.${format}`
+}
+
 // The bytes must look like what the extension claims.
 export function contentMatches(name: string, data: Uint8Array): boolean {
   const ext = extensionOf(name)
-  const starts = (...bytes: number[]) => bytes.every((byte, i) => data[i] === byte)
   switch (ext) {
     case 'png':
-      return starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a)
     case 'jpg':
     case 'jpeg':
-      return starts(0xff, 0xd8, 0xff)
     case 'gif':
-      return starts(0x47, 0x49, 0x46, 0x38) && (data[4] === 0x37 || data[4] === 0x39) && data[5] === 0x61
-    case 'webp':
-      return starts(0x52, 0x49, 0x46, 0x46) && Buffer.from(data.subarray(8, 12)).toString('latin1') === 'WEBP'
+    case 'webp': {
+      const format = imageFormatOf(data)
+      return format !== undefined && IMAGE_TYPES[format] === IMAGE_TYPES[ext]
+    }
     default:
       if (!TEXT_EXTENSIONS.has(ext)) return false
       if (data.includes(0)) return false
@@ -248,7 +273,11 @@ export class FileExchange {
           result.rejected.push(data)
           continue
         }
-        if (!contentMatches(attachment.name, data)) {
+        // An image is whatever its bytes say, and is stored under that
+        // extension: the runner and agy go by the stored name.
+        const format = checked.kind === 'image' ? imageFormatOf(data) : undefined
+        const sourceName = format ? nameForImageFormat(attachment.name, format) : attachment.name
+        if (checked.kind === 'image' ? !format : !contentMatches(attachment.name, data)) {
           result.rejected.push('content_mismatch')
           continue
         }
@@ -258,7 +287,7 @@ export class FileExchange {
           await fs.mkdir(dir, { recursive: true, mode: 0o755 })
           created = true
         }
-        const name = safeFileName(index + 1, attachment.name)
+        const name = safeFileName(index + 1, sourceName)
         const path = join(dir, name)
         // "wx": never follow or overwrite something already there.
         await fs.writeFile(path, data, { mode: 0o644, flag: 'wx' })
