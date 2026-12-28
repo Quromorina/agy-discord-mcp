@@ -48,7 +48,7 @@ Both directions accept the same types: images (`png`, `jpg`/`jpeg`, `gif`, `webp
 **Discord → agy.** For a message that passed the access check, the bridge downloads each attachment into `/inbox/<message id>/`:
 
 - at most 5 files per message, 8 MB each (the declared size is checked first, and the download is cut off at the limit);
-- the extension and the Content-Type Discord reports must both name an allowed type;
+- the extension and the Content-Type Discord reports must both name an allowed type of the same kind (image or text). For an image the two may name different formats (Discord has reported `image/webp` for a `.png` upload): the downloaded bytes decide. They must start with the signature of one of the four image formats (`content_mismatch` otherwise), and the file is stored with the extension of the format it really is, so `shot.png` holding WebP becomes `01-shot.webp`;
 - the URL must be `https://cdn.discordapp.com/…` or `https://media.discordapp.net/…`; redirects are not followed;
 - the file is stored under a rebuilt name such as `01-report_final.png` (letters, digits, `_`, `-` only).
 
@@ -75,8 +75,8 @@ The bridge then opens each listed file without following links, repeats every ch
 | kind | meaning |
 |---|---|
 | `too_many` / `too_large` | over 5 files / over 8 MB |
-| `type_not_allowed` | extension or Content-Type is not on the list |
-| `content_mismatch` | the bytes do not match the extension |
+| `type_not_allowed` | extension or Content-Type is not on the list, or one names an image and the other text |
+| `content_mismatch` | the bytes do not match the extension (for an incoming image: they are none of the allowed image formats) |
 | `bad_url` / `download_failed` | not a Discord CDN URL / the download failed |
 | `symlink` / `hardlink` / `not_file` | a link or something that is not a regular file |
 | `bad_name` / `missing` / `unavailable` | the bridge could not find or use what the runner listed, or the volume is not set up |

@@ -17,6 +17,7 @@ import {
   classifyAttachment,
   contentMatches,
   FileExchange,
+  imageFormatOf,
   isDiscordCdnUrl,
   MAX_FILE_BYTES,
   rejectedInboundNotice,
@@ -30,6 +31,9 @@ const PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
   Buffer.from('rest-of-png'),
 ])
+const WEBP = Buffer.from('RIFF0000WEBPVP8 rest-of-webp')
+const JPEG = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('rest-of-jpeg')])
+const GIF = Buffer.from('GIF89a rest-of-gif')
 const CDN = 'https://cdn.discordapp.com/attachments/1/2'
 // Hard links cannot be made everywhere (some Windows setups); skip there.
 const posix = process.platform !== 'win32'
@@ -55,7 +59,7 @@ function png(name = 'shot.png', extra: Partial<AttachmentMeta> = {}): Attachment
 }
 
 describe('classifyAttachment', () => {
-  it('accepts images and text only when extension and Content-Type agree', () => {
+  it('accepts images and text when extension and Content-Type name the same kind', () => {
     expect(classifyAttachment('a.png', 'image/png')).toBe('image')
     expect(classifyAttachment('a.JPG', 'image/jpeg')).toBe('image')
     expect(classifyAttachment('a.webp', 'image/webp')).toBe('image')
@@ -66,10 +70,25 @@ describe('classifyAttachment', () => {
     expect(classifyAttachment('app.ts', 'video/mp2t')).toBe('text')
   })
 
-  it('refuses mismatches, missing types and everything else', () => {
-    expect(classifyAttachment('a.png', 'image/jpeg')).toBeUndefined()
+  it('lets an image through when the two name different allowed image formats', () => {
+    expect(classifyAttachment('a.png', 'image/webp')).toBe('image')
+    expect(classifyAttachment('a.png', 'image/jpeg')).toBe('image')
+    expect(classifyAttachment('a.JPEG', 'image/png; q=1')).toBe('image')
+    expect(classifyAttachment('a.webp', 'IMAGE/GIF')).toBe('image')
+  })
+
+  it('refuses mismatched kinds, missing types and everything else', () => {
     expect(classifyAttachment('a.png', 'text/plain')).toBeUndefined()
+    expect(classifyAttachment('a.png', 'text/html')).toBeUndefined()
+    expect(classifyAttachment('a.png', 'image/svg+xml')).toBeUndefined()
+    expect(classifyAttachment('a.png', 'image/bmp')).toBeUndefined()
+    expect(classifyAttachment('a.png', 'application/octet-stream')).toBeUndefined()
+    expect(classifyAttachment('a.png', undefined)).toBeUndefined()
+    expect(classifyAttachment('a.png', '')).toBeUndefined()
+    expect(classifyAttachment('a.svg', 'image/png')).toBeUndefined()
+    expect(classifyAttachment('a.svg', 'image/svg+xml')).toBeUndefined()
     expect(classifyAttachment('a.txt', 'image/png')).toBeUndefined()
+    expect(classifyAttachment('a.md', 'image/webp')).toBeUndefined()
     expect(classifyAttachment('a.txt', undefined)).toBeUndefined()
     expect(classifyAttachment('a.txt', 'application/octet-stream')).toBeUndefined()
     expect(classifyAttachment('a.mp4', 'video/mp2t')).toBeUndefined()
@@ -91,6 +110,35 @@ describe('contentMatches', () => {
     expect(contentMatches('a.txt', Buffer.from([0x61, 0x00, 0x62]))).toBe(false)
     expect(contentMatches('a.ts', Buffer.from([0x47, 0xff, 0xfe, 0x80]))).toBe(false)
     expect(contentMatches('a.exe', Buffer.from('text'))).toBe(false)
+  })
+
+  it('still requires the bytes to be the format the extension names', () => {
+    expect(contentMatches('a.png', WEBP)).toBe(false)
+    expect(contentMatches('a.webp', PNG)).toBe(false)
+    expect(contentMatches('a.gif', JPEG)).toBe(false)
+    expect(contentMatches('a.jpeg', JPEG)).toBe(true)
+    expect(contentMatches('a.gif', Buffer.from('GIF88a...'))).toBe(false)
+  })
+})
+
+describe('imageFormatOf', () => {
+  it('names the format of the four allowed signatures and nothing else', () => {
+    expect(imageFormatOf(PNG)).toBe('png')
+    expect(imageFormatOf(JPEG)).toBe('jpg')
+    expect(imageFormatOf(GIF)).toBe('gif')
+    expect(imageFormatOf(Buffer.from('GIF87a'))).toBe('gif')
+    expect(imageFormatOf(WEBP)).toBe('webp')
+    for (const data of [
+      Buffer.alloc(0),
+      Buffer.from('RIFF0000WAVEfmt '),
+      Buffer.from('RIFF'),
+      Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>'),
+      Buffer.from('<!doctype html>'),
+      Buffer.from('BM bitmap'),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+    ]) {
+      expect(imageFormatOf(data), data.toString('latin1')).toBeUndefined()
+    }
   })
 })
 
@@ -241,6 +289,89 @@ describe('FileExchange', () => {
       )
       expect(result.rejected).toEqual(['content_mismatch', 'download_failed', 'download_failed'])
       expect(result.files.map(file => file.name)).toEqual(['04-ok.png'])
+    })
+
+    it('accepts an image whose Content-Type names another image format, by its bytes', async () => {
+      bodies[`${CDN}/webp-inside.png`] = WEBP
+      bodies[`${CDN}/also-webp.png`] = WEBP
+      bodies[`${CDN}/photo.jpeg`] = JPEG
+      bodies[`${CDN}/anim.GIF`] = PNG
+      const result = await exchange().receive(
+        message([
+          // Seen on 2026-12-28: ".png", reported as image/webp, bytes are PNG.
+          png('kuro.png', { contentType: 'image/webp' }),
+          png('webp-inside.png', { contentType: 'image/webp' }),
+          // The two agree with each other, the bytes with neither.
+          png('also-webp.png'),
+          // "jpeg" already means the format of the bytes: the name is kept.
+          png('photo.jpeg', { contentType: 'image/png' }),
+          png('anim.GIF', { contentType: 'image/gif' }),
+        ]),
+      )
+
+      expect(result.rejected).toEqual([])
+      expect(result.files.map(file => [file.name, file.kind])).toEqual([
+        ['01-kuro.png', 'image'],
+        ['02-webp-inside.webp', 'image'],
+        ['03-also-webp.webp', 'image'],
+        ['04-photo.jpeg', 'image'],
+        ['05-anim.png', 'image'],
+      ])
+      const dir = join(inbox, '1234567890')
+      expect(readdirSync(dir).sort()).toEqual(result.files.map(file => file.name))
+      for (const file of result.files) {
+        expect(file.name).toMatch(SAFE_FILE_NAME)
+        expect(file.path).toBe(join(dir, file.name))
+        // What is stored always passes the check the later stages make.
+        expect(contentMatches(file.name, readFileSync(file.path)), file.name).toBe(true)
+      }
+      expect(readFileSync(result.files[0].path).equals(PNG)).toBe(true)
+      expect(readFileSync(result.files[1].path).equals(WEBP)).toBe(true)
+    })
+
+    it('refuses a mismatched image whose bytes are none of the allowed formats', async () => {
+      bodies[`${CDN}/script.png`] = Buffer.from('#!/bin/sh\nrm -rf /\n')
+      bodies[`${CDN}/vector.png`] = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')
+      bodies[`${CDN}/sound.webp`] = Buffer.from('RIFF0000WAVEfmt ')
+      bodies[`${CDN}/empty.png`] = Buffer.alloc(0)
+      const result = await exchange().receive(
+        message([
+          png('script.png', { contentType: 'image/webp' }),
+          png('vector.png', { contentType: 'image/jpeg' }),
+          png('sound.webp', { contentType: 'image/png' }),
+          png('empty.png', { contentType: 'image/gif' }),
+        ]),
+      )
+      expect(result).toEqual({
+        files: [],
+        rejected: ['content_mismatch', 'content_mismatch', 'content_mismatch', 'content_mismatch'],
+      })
+      expect(fetched).toHaveLength(4)
+      expect(readdirSync(inbox)).toEqual([])
+    })
+
+    it('still refuses svg, text and untyped mismatches without fetching', async () => {
+      const result = await exchange().receive(
+        message([
+          png('a.png', { contentType: 'image/svg+xml' }),
+          png('b.svg', { contentType: 'image/png' }),
+          png('c.png', { contentType: 'text/html' }),
+          png('d.txt', { contentType: 'image/png' }),
+          png('e.png', { contentType: undefined }),
+        ]),
+      )
+      expect(result.files).toEqual([])
+      expect(result.rejected).toEqual(Array(5).fill('type_not_allowed'))
+      expect(fetched).toEqual([])
+      expect(readdirSync(inbox)).toEqual([])
+    })
+
+    it('does not let image bytes pass under a text name', async () => {
+      bodies[`${CDN}/notes.txt`] = PNG
+      const result = await exchange().receive(
+        message([png('notes.txt', { contentType: 'text/plain' })]),
+      )
+      expect(result).toEqual({ files: [], rejected: ['content_mismatch'] })
     })
 
     it('reports every file as unavailable when no inbox is configured', async () => {
